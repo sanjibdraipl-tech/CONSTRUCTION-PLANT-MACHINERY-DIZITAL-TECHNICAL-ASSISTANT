@@ -26,6 +26,7 @@ import { JobCardInspectionView } from './views/JobCardInspectionView';
 import { TyreBatteryView } from './views/TyreBatteryView';
 import { SettingsView } from './views/SettingsView';
 import { BridgePmControlView } from './views/BridgePmControlView';
+import { PmAutomationRev5View } from './views/PmAutomationRev5View';
 
 import {
   Equipment,
@@ -382,6 +383,13 @@ export default function App() {
           {currentView === 'bridge-pm-control' && (
             <BridgePmControlView
               equipmentList={equipment}
+              onOpenDiagnosticWithQuery={handleOpenDiagnosticWithQuery}
+              onNavigate={(v) => setCurrentView(v)}
+            />
+          )}
+
+          {currentView === 'pm-automation-rev5' && (
+            <PmAutomationRev5View
               onOpenDiagnosticWithQuery={handleOpenDiagnosticWithQuery}
               onNavigate={(v) => setCurrentView(v)}
             />

@@ -20,6 +20,9 @@ import {
   Square,
   Headphones,
   Speaker,
+  Mic,
+  MicOff,
+  Loader2,
 } from 'lucide-react';
 import { Equipment } from '../types';
 import { voiceAgent, VoiceState } from '../utils/voiceAgent';
@@ -366,20 +369,61 @@ export const TechnicalDiagnosticView: React.FC<TechnicalDiagnosticViewProps> = (
               </div>
             </div>
 
-            {/* Operator Complaint (Text Input Only) */}
+            {/* Operator Complaint (Text + Voice Input) */}
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label className="text-slate-300 font-semibold block">
                   Primary Operator Complaint <span className="text-amber-400">*</span>
                 </label>
+                <button
+                  type="button"
+                  disabled={voiceState.isTranscribing}
+                  onClick={() => {
+                    voiceAgent.unlockAudio();
+                    if (voiceState.isListening) {
+                      voiceAgent.stopListening();
+                    } else {
+                      voiceAgent.startListening((transcript: string) => {
+                        if (transcript.trim()) {
+                          setComplaint(transcript.trim());
+                        }
+                      });
+                    }
+                  }}
+                  className={`flex items-center space-x-1 rounded-md px-2 py-0.5 text-[11px] font-bold transition-all cursor-pointer ${
+                    voiceState.isListening
+                      ? 'bg-red-600 text-white animate-pulse'
+                      : 'bg-amber-500/15 text-amber-400 border border-amber-500/30 hover:bg-amber-500 hover:text-slate-950'
+                  }`}
+                >
+                  {voiceState.isTranscribing ? (
+                    <>
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>Converting...</span>
+                    </>
+                  ) : voiceState.isListening ? (
+                    <>
+                      <MicOff className="h-3 w-3" />
+                      <span>Stop Voice</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-3 w-3" />
+                      <span>Speak Complaint</span>
+                    </>
+                  )}
+                </button>
               </div>
               <textarea
                 rows={2}
                 value={complaint}
                 onChange={(e) => setComplaint(e.target.value)}
-                placeholder="Describe what the operator observed or reported..."
+                placeholder="Speak or describe what the operator observed or reported..."
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 p-2.5 text-white placeholder-slate-600 focus:border-amber-500 focus:outline-none"
               />
+              {voiceState.micError && (
+                <p className="mt-1 text-[11px] text-red-300">{voiceState.micError}</p>
+              )}
             </div>
 
             {/* Detailed Symptoms & Error Code */}

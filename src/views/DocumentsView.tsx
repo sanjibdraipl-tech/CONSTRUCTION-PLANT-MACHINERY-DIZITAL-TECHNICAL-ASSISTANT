@@ -198,18 +198,31 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({ documents, onUploa
                   <div className="flex items-center space-x-1.5 shrink-0">
                     <button
                       onClick={() => setViewingDoc(doc)}
-                      className="p-1.5 rounded bg-slate-800 text-slate-300 hover:text-white"
+                      className="p-1.5 rounded bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
                       title="Preview Document Details"
                     >
                       <Eye className="h-3.5 w-3.5" />
                     </button>
-                    <button
-                      onClick={() => alert(`Downloading ${doc.fileName}...`)}
-                      className="p-1.5 rounded bg-slate-800 text-slate-300 hover:text-white"
-                      title="Download"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                    </button>
+                    {doc.fileUrl ? (
+                      <a
+                        href={doc.fileUrl}
+                        download={doc.fileName}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="p-1.5 rounded bg-emerald-700/80 text-white hover:bg-emerald-600"
+                        title="Open / Download Real PDF"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </a>
+                    ) : (
+                      <button
+                        onClick={() => alert(`Downloading ${doc.fileName}...`)}
+                        className="p-1.5 rounded bg-slate-800 text-slate-300 hover:text-white cursor-pointer"
+                        title="Download"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -280,9 +293,20 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({ documents, onUploa
             </div>
 
             <div className="pt-2 flex justify-end space-x-2">
+              {viewingDoc.fileUrl && (
+                <a
+                  href={viewingDoc.fileUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center space-x-1.5 rounded bg-amber-500 px-4 py-2 text-xs font-bold text-slate-950 hover:bg-amber-400"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  <span>Open Full PDF</span>
+                </a>
+              )}
               <button
                 onClick={() => setViewingDoc(null)}
-                className="rounded bg-slate-800 px-4 py-2 text-xs font-semibold text-white"
+                className="rounded bg-slate-800 px-4 py-2 text-xs font-semibold text-white cursor-pointer"
               >
                 Close Preview
               </button>

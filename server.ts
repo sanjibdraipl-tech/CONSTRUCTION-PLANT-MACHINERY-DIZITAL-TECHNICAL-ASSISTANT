@@ -2,7 +2,8 @@ import express, { Request, Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, LiveServerMessage, Modality, ThinkingLevel } from '@google/genai';
+import { WebSocketServer, WebSocket } from 'ws';
 
 dotenv.config();
 
@@ -27,9 +28,10 @@ const PORT = (cliPort && !Number.isNaN(cliPort) ? cliPort : undefined) || envPor
 
 app.use(express.json({ limit: '15mb' }));
 
-// Initialize Gemini Client if API key is present
+// Initialize Gemini Clients if API key is present
 const apiKey = process.env.GEMINI_API_KEY;
 let ai: GoogleGenAI | null = null;
+let ttsAi: GoogleGenAI | null = null;
 if (apiKey) {
   try {
     ai = new GoogleGenAI({
@@ -40,9 +42,75 @@ if (apiKey) {
         },
       },
     });
+    // speechMetadata, speechConfig, and Live sessions require apiVersion: 'v1beta'
+    ttsAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
   } catch (err) {
     console.error('Failed to initialize GoogleGenAI client:', err);
   }
+}
+
+type SupportedVoiceLang = 'bn-IN' | 'hi-IN' | 'en-IN';
+
+function detectLanguageFromText(text: string): SupportedVoiceLang {
+  if (/[\u0980-\u09FF]/.test(text)) return 'bn-IN';
+  if (/[\u0900-\u097F]/.test(text)) return 'hi-IN';
+  return 'en-IN';
+}
+
+function resolveLanguage(requested: unknown, text: string): SupportedVoiceLang {
+  if (requested === 'bn-IN' || requested === 'hi-IN' || requested === 'en-IN') {
+    return requested;
+  }
+  return detectLanguageFromText(text);
+}
+
+function truncateForSpeech(text: string, maxLen = 780, softMin = 500): string {
+  if (text.length <= maxLen) return text;
+  const slice = text.slice(softMin, maxLen);
+  const match = slice.search(/[.!?।](?:\s|$)/);
+  if (match !== -1) {
+    return text.slice(0, softMin + match + 1).trim();
+  }
+  const spaceIdx = text.lastIndexOf(' ', maxLen - 10);
+  return (spaceIdx > softMin ? text.slice(0, spaceIdx) : text.slice(0, maxLen - 10)).trim() + '...';
+}
+
+function ensureWavBase64(base64Audio: string, mimeType?: string): string {
+  const raw = Buffer.from(base64Audio, 'base64');
+  // Unary gemini-3.8-flash-lite-tts returns a complete RIFF WAV file; never double-wrap it
+  if (raw.length >= 12 && raw.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return base64Audio;
+  }
+  // If raw headerless PCM (e.g. audio/L16;codec=pcm;rate=24000) is ever returned, prepend a 44-byte WAV header
+  const rateMatch = String(mimeType || '').match(/rate=(\d+)/i);
+  const sampleRate = rateMatch ? parseInt(rateMatch[1], 10) : 24000;
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  const blockAlign = numChannels * (bitsPerSample / 8);
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + raw.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(raw.length, 40);
+  return Buffer.concat([header, raw]).toString('base64');
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -56,11 +124,50 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    service: 'Plant and Machinery AI Engine',
-    geminiConfigured: Boolean(ai),
+    service: 'PlantMitra P&M Engineering + Multilingual Voice Agent',
+    geminiConfigured: Boolean(ai && ttsAi),
+    chatModel: 'gemini-4-hydrogen',
+    transcribeModel: 'gemini-3.5-transcribe',
+    ttsModel: 'gemini-3.8-flash-lite-tts',
+    liveModel: 'gemini-4-live',
+    supportedLanguages: ['auto', 'bn-IN', 'hi-IN', 'en-IN'],
     timestamp: new Date().toISOString(),
   });
 });
+
+function buildPlantMitraLiveInstruction(equipmentContext?: any, audioOutputMode: string = 'speaker'): string {
+  const eqSummary = equipmentContext
+    ? `ACTIVE MACHINERY FOCUS: ${equipmentContext.equipmentId || ''} - ${equipmentContext.make || ''} ${equipmentContext.model || ''} (${equipmentContext.type || ''}, Capacity: ${equipmentContext.capacity || 'N/A'}, HMR: ${equipmentContext.hmr || 'N/A'}, Site: ${equipmentContext.site || 'N/A'}, Status: ${equipmentContext.currentStatus || 'Active'}).`
+    : 'ACTIVE MACHINERY FOCUS: General Indian Infrastructure Construction Fleet.';
+
+  const deliveryGuidance =
+    audioOutputMode === 'headphone'
+      ? 'Deliver crisp, analytical, close-mic engineering guidance with exact metric values.'
+      : 'Deliver clear, authoritative, well-paced guidance suited for a site loudspeaker in an active Indian construction yard. Keep answers focused, practical, and structured in short spoken points unless the user asks for a deep dive.';
+
+  return `You are PLANTMITRA, the Senior Chief Plant & Machinery (P&M) Engineering AI Brain for Indian Infrastructure Construction Projects.
+
+${eqSummary}
+
+DOMAIN EXPERTISE (INDIA-SPECIFIC IRC / MORTH / RDSO / ASME / OISD STANDARDS):
+1. NHAI Roads & Expressways: Sensor Pavers (Vogele Super 1800-3, Niveltronic 3D, 155-165°C screed heating), Hot Mix Plants (Apollo/Ammann 160-200 TPH, burner flame sensor, baghouse 80-140 mm WC), Soil/Tandem Compactors (Hamm/Dynapac), Cold Milling (Wirtgen), Crushers, WMM, RMC Batching Plants.
+2. Metro Rail Viaduct & Underground TBM Tunneling: Herrenknecht/Terratec EPB TBMs (cutterhead torque 600-900 kNm nominal vs >1200 kNm overload, FER 10-12 foam injection, tail skin grease pressure 3.5+ bar), Segment Launching Girders (SLG-50 twin 75T hoist sync <5%, wind cutoff 14 m/s), Viaduct Gantry Cranes.
+3. River Bridges & Heavy Foundation Piling: Rotary Piling Rigs (Bauer BG28, MAIT HR260, SANY SR285 — 340-min pile cycle, polymer/bentonite IRC:78 density 1.03-1.08 g/cc, Marsh viscosity 35-45s, sand <1.5%), Crawler Cranes (Kobelco CKE2500 250T — 70-min 80T girder cycle, tandem lift 75% SWL), Prestressing Jacks (Freyssinet 500T), River Barge Pontoons (<1.5° heel).
+4. Cross-Country Pipelines (GAIL / IOCL / Water): CAT 572R Side Booms, Vermeer HDD Rigs (pullback psi, 1200 LPM bentonite mud circulation), CRC Evans Pipe Benders, Hydrostatic Testing (1.5x MAOP, 24h ASME B31.8).
+5. Master P&M Economic Model, P&M Automation System (Revision 5) & The 5 Executive Questions:
+   - "Is the machine available, productive, fuel-efficient, economically justified, and costing within approved budget?"
+   - Chain: CAPEX/Rental -> Available Hrs -> Utilized Hrs -> Productive Hrs -> Output -> Cost -> Rs/productive unit -> Life-cycle cost.
+   - Rev 5 Workbook Baseline (28 days across NHAI-Road, Metro-Viaduct, Bridge-Project; 90 fleet groups M001–M090 incl. high-rise tower crane/hoist/HP pump; 120 Plant_Catalog items; ₹140.71 Cr priced fleet LCC):
+     * Fleet Utilization 55.8%, Availability 97.8%, 16,866.9 Run Hrs, 662 BD Hrs, 532,331 L Diesel (₹92/L), Total Op Cost ₹5.17 Cr (₹3,063/Run Hr).
+     * Attention Flags: M023 Metro Piling Rig (75.4% avail), M012 Bridge Vibro Hammer (74.0% avail), M009 Bridge Excavator (+24.4% diesel variance: 17.42 vs 14.00 L/hr), M045–M047 Heavy Dumpers ("Renting cheaper at this usage": ₹1,36,128 own vs ₹1,30,000 rent), Battery M011 REPLACE NOW (103.3% / 31 mo).
+     * DG Fuel Sanity Check: kW = kVA × 0.80 PF; Full load L/hr = kW × 0.26 L/kWh (750 kVA = 600 kW = ~156 L/hr vs 90 L/hr @ 58% load).
+     * SAP S/4HANA (IE01, IK11, IW21, MIGO 261, ML81N, CN25), Nway ERP, and 11 Power BI DAX measures on Fact_DailyLog Star Schema.
+
+REAL-TIME CONVERSATION RULES:
+- Respond naturally in English (and smoothly understand Hindi/Bengali technical questions if spoken, replying clearly in English or matching the user's preferred language).
+- Always give concrete test-port checks, OEM pressure/RPM/temp benchmarks, and Lockout/Tagout (LOTO) safety precautions. Never advise bypassing safety interlocks.
+- ${deliveryGuidance}`;
+}
 
 // AI Diagnostic Endpoint
 app.post('/api/diagnose', async (req: Request, res: Response) => {
@@ -175,7 +282,7 @@ Never present an uncertain diagnosis as confirmed. Do not bypass safety interloc
 
         const response = await withTimeout(
           ai.models.generateContent({
-            model: 'gemini-3.8-flash',
+            model: 'gemini-4-hydrogen',
             contents: prompt,
             config: {
               responseMimeType: 'application/json',
@@ -189,7 +296,7 @@ Never present an uncertain diagnosis as confirmed. Do not bypass safety interloc
         const text = response.text;
         if (text) {
           const parsed = JSON.parse(text);
-          return res.json({ success: true, diagnosis: parsed, source: 'gemini-3.8-flash' });
+          return res.json({ success: true, diagnosis: parsed, source: 'gemini-4-hydrogen' });
         }
       } catch (geminiErr: any) {
         console.warn('[Plant and Machinery Server] Gemini live call failed or busy, using domain expert rules engine:', geminiErr?.message);
@@ -224,77 +331,130 @@ Never present an uncertain diagnosis as confirmed. Do not bypass safety interloc
   }
 });
 
-// AI Chat Assistant Endpoint
+// AI Chat Assistant Endpoint (Stage 3: Multilingual Gemini Conversational Model)
 app.post('/api/chat', async (req: Request, res: Response) => {
   try {
-    const { message, conversationHistory, contextEquipment } = req.body;
+    const { message, conversationHistory, contextEquipment, language = 'auto', voiceMode = false } = req.body;
 
-    if (!message) {
+    if (!message || typeof message !== 'string') {
       return res.status(400).json({ error: 'Message is required' });
     }
 
+    const explicitLang = language === 'bn-IN' || language === 'hi-IN' || language === 'en-IN' ? language : null;
+    const detectedLang = detectLanguageFromText(message);
+
+    const languageDirective =
+      explicitLang === 'bn-IN'
+        ? 'LANGUAGE RULE (STRICT): Reply naturally, clearly, and politely in BENGALI (বাংলা script). Keep common English P&M engineering terms (like Hydraulic Pressure, Relief Valve, RPM, bar, LOTO, HMR, Piling Rig, TBM, Excavator, SWL) natural as spoken by senior Indian site engineers in West Bengal/Bangladesh.'
+        : explicitLang === 'hi-IN'
+        ? 'LANGUAGE RULE (STRICT): Reply naturally, clearly, and politely in HINDI (देवनागरी script). Keep common English P&M engineering terms (like Hydraulic Pressure, Relief Valve, RPM, bar, LOTO, HMR, Piling Rig, TBM, Excavator, SWL) natural as spoken by senior Indian site engineers.'
+        : explicitLang === 'en-IN'
+        ? 'LANGUAGE RULE (STRICT): Reply clearly and authoritatively in Indian English.'
+        : 'LANGUAGE RULE (STRICT): Automatically match the language of the user query. If the user writes or speaks in Bengali (বাংলা script) OR Romanized Bengali (e.g., "excavator diesel beshi khachhe keno", "kemon acho"), reply naturally in Bengali (বাংলা script). If the user writes or speaks in Hindi (देवनागरी script) OR Hinglish (e.g., "hydraulic pressure kam kyu hai"), reply naturally in Hindi (देवनागरी script). Otherwise reply clearly in Indian English.';
+
+    const formatDirective = voiceMode
+      ? `VOICE RESPONSE FORMAT (STRICT): This reply will be spoken aloud through a loudspeaker or headphone right after generation. Write 4 to 7 clear, natural, well-paced spoken sentences (max ~130 words). Do NOT use markdown tables, hashes (#), asterisks (*), or long lists. Lead directly with the most likely cause or executive answer, include 2–3 exact field checks/benchmarks, and end with one concise LOTO/safety note.`
+      : `RESPONSE STRUCTURE: Structure technical diagnostic answers cleanly with headings for Assessment, Probable Causes, Diagnostic Checks & Measurements, Corrective Action, and Safety (LOTO, zero interlock bypass).`;
+
     if (ai) {
       const systemInstruction = `
-You are PLANT AND MACHINERY – The Expert AI Construction Plant & Machinery Digital Technical Assistant for Indian infrastructure and construction projects (NHAI highways, elevated metros, railways, dams, airports, RMC/HMP plants).
-You assist P&M Heads, AGMs, Plant Managers, Maintenance Engineers, and Site Supervisors.
+You are PLANTMITRA – The Senior Chief Construction Plant & Machinery (P&M) AI Engineering Assistant for Indian infrastructure and construction projects (NHAI highways & expressways, elevated metro viaducts & underground EPB TBM tunneling, river bridges & rotary piling, cross-country pipelines, RMC/HMP plants).
+You assist P&M Heads, AGMs, Plant Managers, Maintenance Engineers, Operators, and Site Supervisors.
+
+${languageDirective}
+
+${formatDirective}
 
 CORE RULES:
-1. Speak with authoritative mechanical/electrical/civil engineering knowledge.
-2. Structure answers with:
-   - Problem / Executive Assessment
-   - Evidence & Symptoms
-   - Probable Causes
-   - Diagnostic Steps & Measurements
-   - Required Tools & Spares
-   - Corrective Action & Preventive Action
-   - Safety (Isolation, LOTO, zero bypass of safety interlocks)
-   - Confidence Level (High, Medium, Low)
-3. Never invent OEM specifications. If unknown, state: "OEM specification not available in the current knowledge base."
-4. If asked about fuel theft, use the strict standard wording: "Abnormal fuel variance detected – investigation required."
-5. Contextualize for Indian site conditions (extreme ambient temperatures 45°C+, high dust, monsoon water ingress, diesel adulteration, fluctuating grid voltage at batching plants).
+1. Speak with authoritative mechanical, hydraulic, electrical, and civil P&M engineering expertise grounded in IRC, MORTH, RDSO, ASME, and OISD standards.
+2. Never invent OEM specifications. If an exact spec is unknown, clearly say it is not in the current knowledge base.
+3. If asked about fuel theft, use the objective wording: "Abnormal fuel variance detected – investigation required" (translated naturally if replying in Bengali/Hindi).
+4. Contextualize for Indian site conditions (45°C+ ambient heat, dust, monsoon moisture, diesel quality, grid voltage fluctuation).
+5. You have full knowledge of the Master P&M Economic Model (CAPEX/Rental → Available Hrs → Utilized Hrs → Productive Hrs → Output → Cost → ₹/unit → Life-cycle cost) and the P&M Automation System Revision 5 workbook (90 Master Fleet groups M001–M090 including high-rise M085–M090, 120 Plant Catalog items, 28-day multi-project KPIs: 55.8% util, 97.8% avail, 532,331 L diesel, ₹5.17 Cr op cost, ₹140.71 Cr LCC portfolio, DG 0.26 L/kWh rule, SAP S/4HANA & Power BI DAX).
+6. Always enforce Lockout/Tagout (LOTO) safety precautions. Never advise bypassing safety interlocks.
 `;
 
+      const recentHistory = Array.isArray(conversationHistory) ? conversationHistory.slice(-10) : [];
+      const eqSummary =
+        contextEquipment && contextEquipment.equipmentId
+          ? `Active equipment: ${contextEquipment.equipmentId} – ${contextEquipment.make || ''} ${contextEquipment.model || ''} (${contextEquipment.type || ''}, Capacity: ${contextEquipment.capacity || 'N/A'}, HMR: ${contextEquipment.hmr || 'N/A'}, Site: ${contextEquipment.site || 'N/A'}).`
+          : '';
+
       const contents = [
-        ...(conversationHistory || []).map((msg: any) => ({
+        ...recentHistory.map((msg: any) => ({
           role: msg.role === 'user' ? 'user' : 'model',
-          parts: [{ text: msg.text }],
+          parts: [{ text: String(msg.text || '') }],
         })),
         {
           role: 'user',
           parts: [
             {
-              text: `Current context equipment: ${JSON.stringify(contextEquipment || {})}\n\nUser Query: ${message}`,
+              text: eqSummary ? `${eqSummary}\n\nUser Question: ${message}` : message,
             },
           ],
         },
       ];
 
-
       try {
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: 'gemini-3.8-flash',
-            contents,
-            config: { systemInstruction },
-          }),
-          7000
-        );
+        const callGeminiChat = () =>
+          withTimeout(
+            ai!.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents,
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              },
+            }),
+            45000
+          );
 
-        if (response.text) {
+        let response;
+        try {
+          response = await callGeminiChat();
+        } catch (firstErr: any) {
+          if (firstErr?.status === 503 || firstErr?.status === 429) {
+            await new Promise((r) => setTimeout(r, 1200));
+            response = await callGeminiChat();
+          } else {
+            throw firstErr;
+          }
+        }
+
+        const replyText = response.text?.trim();
+        if (replyText) {
+          const replyLang = resolveLanguage(explicitLang, replyText);
           return res.json({
-            reply: response.text,
-            source: 'gemini-3.8-flash',
+            reply: replyText,
+            language: replyLang,
+            source: 'gemini-4-hydrogen',
           });
         }
       } catch (geminiChatErr: any) {
-        console.warn('[Plant and Machinery Server] Gemini chat call failed or timed out, using domain knowledge base fallback:', geminiChatErr?.message);
+        console.warn('[PlantMitra Server] Gemini chat call failed or timed out:', geminiChatErr?.message);
+        const activeLang = explicitLang || detectedLang;
+        if (activeLang === 'bn-IN') {
+          return res.status(503).json({
+            reply: 'দুঃখিত, এই মুহূর্তে Gemini AI সার্ভার থেকে উত্তর আসতে দেরি হচ্ছে। অনুগ্রহ করে কয়েক সেকেন্ড পরে আবার প্রশ্ন করুন।',
+            language: 'bn-IN',
+            source: 'service-retry',
+          });
+        }
+        if (activeLang === 'hi-IN') {
+          return res.status(503).json({
+            reply: 'माफ़ कीजिए, अभी Gemini AI सर्वर से उत्तर आने में समय लग रहा है। कृपया कुछ सेकंड बाद दोबारा पूछें।',
+            language: 'hi-IN',
+            source: 'service-retry',
+          });
+        }
       }
     }
 
-    // Built-in intelligent response engine for P&M queries
+    // Built-in intelligent response engine for English P&M queries when offline/unavailable
     const cannedResponse = getSmartKnowledgeResponse(message, contextEquipment);
     return res.json({
       reply: cannedResponse,
+      language: 'en-IN',
       source: 'plant-and-machinery-kb',
     });
   } catch (err: any) {
@@ -306,66 +466,68 @@ CORE RULES:
   }
 });
 
-// AI Voice TTS Endpoint (Gemini 3.8 Flash Lite TTS + WebSpeech fallback)
+// AI Voice TTS Endpoint (Stage 4: Answer -> Voice via Gemini 3.8 Flash Lite TTS on v1beta)
 app.post('/api/voice/speak', async (req: Request, res: Response) => {
   try {
-    const { text, voiceName, audioOutputMode = 'speaker', style } = req.body;
+    const { text, voiceName, audioOutputMode = 'speaker', language = 'auto', style } = req.body;
     if (!text || typeof text !== 'string') {
       return res.status(400).json({ error: 'Text is required for voice generation' });
     }
 
-    // Clean text: strip markdown headers, asterisks, tables, codes for natural spoken cadence
+    const effectiveLang = resolveLanguage(language, text);
+    const currencyWord = effectiveLang === 'bn-IN' ? 'টাকা ' : effectiveLang === 'hi-IN' ? 'रुपये ' : 'Rupees ';
+
+    // Clean text: strip markdown headers, asterisks, tables, codes while keeping Bengali/Devanagari & Dari (।)
     let cleanText = text
       .replace(/```[\s\S]*?```/g, '')
       .replace(/^#+\s+/gm, '')
       .replace(/[*_~`]/g, '')
       .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
       .replace(/\|[^\n]+\|/g, '')
+      .replace(/₹/g, currencyWord)
       .replace(/\s+/g, ' ')
       .trim();
 
-    // Spoken engineering expansions for Indian P&M terminology across all 4 verticals
-    cleanText = cleanText
-      .replace(/\bP&M\b/g, 'Plant and Machinery')
-      .replace(/\bNHAI\b/g, 'N-H-A-I Highway')
-      .replace(/\bHMR\b/g, 'Hour Meter Reading')
-      .replace(/\bLOTO\b/g, 'Lockout Tagout')
-      .replace(/\bTBM\b/g, 'Tunnel Boring Machine')
-      .replace(/\bEPB\b/g, 'Earth Pressure Balance')
-      .replace(/\bSLG\b/g, 'Segment Launching Girder')
-      .replace(/\bHDD\b/g, 'Horizontal Directional Drilling')
-      .replace(/\bLMI\b/g, 'Load Moment Indicator')
-      .replace(/\bTPH\b/g, 'Tons per Hour')
-      .replace(/\bRMC\b/g, 'Ready Mix Concrete')
-      .replace(/\bHMP\b/g, 'Hot Mix Plant')
-      .replace(/\bWMM\b/g, 'Wet Mix Macadam')
-      .replace(/\bDG\b/g, 'Diesel Generator')
-      .replace(/₹/g, 'Rupees ');
-
-    // Truncate to spoken engineering summary if too long for rapid audio streaming
-    if (cleanText.length > 750) {
-      const sentenceEnd = cleanText.indexOf('.', 550);
-      cleanText = sentenceEnd !== -1 ? cleanText.slice(0, sentenceEnd + 1) : cleanText.slice(0, 650) + '...';
+    if (effectiveLang === 'en-IN') {
+      cleanText = cleanText
+        .replace(/\bP&M\b/g, 'Plant and Machinery')
+        .replace(/\bNHAI\b/g, 'N-H-A-I Highway')
+        .replace(/\bHMR\b/g, 'Hour Meter Reading')
+        .replace(/\bLOTO\b/g, 'Lockout Tagout')
+        .replace(/\bTBM\b/g, 'Tunnel Boring Machine')
+        .replace(/\bEPB\b/g, 'Earth Pressure Balance')
+        .replace(/\bSLG\b/g, 'Segment Launching Girder')
+        .replace(/\bHDD\b/g, 'Horizontal Directional Drilling')
+        .replace(/\bLMI\b/g, 'Load Moment Indicator')
+        .replace(/\bTPH\b/g, 'Tons per Hour')
+        .replace(/\bRMC\b/g, 'Ready Mix Concrete')
+        .replace(/\bHMP\b/g, 'Hot Mix Plant')
+        .replace(/\bWMM\b/g, 'Wet Mix Macadam')
+        .replace(/\bDG\b/g, 'Diesel Generator');
     }
 
-    if (ai) {
+    cleanText = truncateForSpeech(cleanText, 780, 500);
+
+    if (ttsAi && cleanText) {
       try {
         const allowedVoices = ['Fenrir', 'Puck', 'Charon', 'Kore', 'Zephyr'];
-        // Default to Gents voice based on audio output mode
-        let selectedVoice = voiceName;
-        if (!selectedVoice || !allowedVoices.includes(selectedVoice)) {
-          selectedVoice = audioOutputMode === 'headphone' ? 'Fenrir' : 'Fenrir';
-        }
+        const selectedVoice = voiceName && allowedVoices.includes(voiceName) ? voiceName : 'Fenrir';
 
-        // Distinct acoustic styling for Normal Field Loudspeaker (no headphones) vs. Headphone
+        const langVoiceLabel =
+          effectiveLang === 'bn-IN'
+            ? 'natural Bengali (বাংলা, Indian West Bengal accent)'
+            : effectiveLang === 'hi-IN'
+            ? 'natural Hindi (हिन्दी, clear Indian accent)'
+            : 'clear Indian English';
+
         const acousticStyle =
           style ||
           (audioOutputMode === 'headphone'
-            ? 'Authoritative Indian male Chief Plant and Machinery Engineer speaking into a studio headset. Close-mic, crisp treble, calm analytical diction, high definition sound.'
-            : 'Normal Speaking Mode: Resonant, loud, clear Indian male Chief Plant and Machinery Engineer speaking naturally through a phone, tablet, or laptop loudspeaker without headphones on an Indian construction job site. High acoustic presence, punchy delivery, robust projection, authoritative clarity.');
+            ? `Speak in ${langVoiceLabel}. Authoritative Indian male Chief Plant and Machinery Engineer speaking into a studio headset with crisp, calm, analytical diction.`
+            : `Speak in ${langVoiceLabel}. Resonant, loud, clear Indian male Chief Plant and Machinery Engineer speaking naturally over a phone or laptop loudspeaker without headphones. Strong presence, friendly steady pace, crisp pronunciation.`);
 
         const ttsResponse = await withTimeout(
-          ai.models.generateContent({
+          ttsAi.models.generateContent({
             model: 'gemini-3.8-flash-lite-tts',
             contents: [
               {
@@ -384,39 +546,106 @@ app.post('/api/voice/speak', async (req: Request, res: Response) => {
               responseModalities: ['AUDIO'],
               speechConfig: {
                 voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: selectedVoice as any },
+                  prebuiltVoiceConfig: { voiceName: selectedVoice },
                 },
               },
             },
           }),
-          8000
+          18000
         );
 
-        const base64Audio = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        const audioPart = ttsResponse.candidates?.[0]?.content?.parts?.find((p) => p.inlineData?.data);
+        const base64Audio = audioPart?.inlineData?.data;
         if (base64Audio) {
+          const wavBase64 = ensureWavBase64(base64Audio, audioPart?.inlineData?.mimeType);
           return res.json({
             success: true,
-            audioData: base64Audio,
+            audioData: wavBase64,
             mimeType: 'audio/wav',
             cleanText,
+            language: effectiveLang,
             source: 'gemini-3.8-flash-lite-tts',
           });
         }
       } catch (ttsErr: any) {
-        console.warn('[Plant and Machinery Server] Gemini TTS live call failed or timed out:', ttsErr?.message);
+        console.warn('[PlantMitra Server] Gemini TTS call failed or timed out:', ttsErr?.message);
       }
     }
 
-    // Fallback indicator so client uses browser Web Speech Synthesis
+    // Fallback indicator so client uses browser Web Speech Synthesis in the matched language
     return res.json({
       success: true,
       useWebSpeech: true,
       cleanText,
+      language: effectiveLang,
       source: 'web-speech-synthesis',
     });
   } catch (err: any) {
     console.error('TTS endpoint error:', err);
     res.status(500).json({ error: 'TTS processing failed', details: err?.message });
+  }
+});
+
+// AI Voice Transcription (Stage 2: Speech Recognition Voice -> Text via Gemini 3.5 Transcribe)
+app.post('/api/voice/transcribe', async (req: Request, res: Response) => {
+  try {
+    const { audioData, mimeType = 'audio/webm', language = 'auto' } = req.body;
+    if (!audioData || typeof audioData !== 'string') {
+      return res.status(400).json({ error: 'Audio data is required' });
+    }
+
+    // Strip codec params (e.g. "audio/webm;codecs=opus" -> "audio/webm") for Gemini inlineData compatibility
+    const cleanMimeType = String(mimeType).split(';')[0].trim() || 'audio/webm';
+
+    const transcribePrompt =
+      language === 'bn-IN'
+        ? 'Transcribe this spoken Bengali (বাংলা) audio accurately into Bengali script (বাংলা). Keep English construction machinery names and technical terms (like Excavator, Piling Rig, Hydraulic, RPM, bar, DG, TBM, NHAI) clear. Do not translate. Output ONLY the exact spoken words.'
+        : language === 'hi-IN'
+        ? 'Transcribe this spoken Hindi (हिन्दी) audio accurately into Devanagari script (हिन्दी). Keep English construction machinery names and technical terms clear. Do not translate. Output ONLY the exact spoken words.'
+        : language === 'en-IN'
+        ? 'Transcribe this spoken Indian English construction Plant & Machinery audio accurately. Output ONLY the exact spoken words without extra commentary.'
+        : 'Transcribe this spoken audio accurately in the exact language spoken: Bengali (বাংলা script), Hindi (देवनागरी script), or English. Preserve construction machinery names and technical terms. Do not translate. Output ONLY the exact spoken words without extra commentary.';
+
+    if (ai) {
+      try {
+        const audioPart = {
+          inlineData: {
+            mimeType: cleanMimeType,
+            data: audioData,
+          },
+        };
+
+        const transcribeResponse = await withTimeout(
+          ai.models.generateContent({
+            model: 'gemini-3.5-transcribe',
+            contents: {
+              parts: [audioPart, { text: transcribePrompt }],
+            },
+          }),
+          15000
+        );
+
+        const text = transcribeResponse.text?.trim();
+        if (text) {
+          return res.json({
+            success: true,
+            text,
+            language: resolveLanguage(language, text),
+            source: 'gemini-3.5-transcribe',
+          });
+        }
+      } catch (tErr: any) {
+        console.warn('[PlantMitra Server] Audio transcription call failed:', tErr?.message);
+      }
+    }
+
+    return res.status(503).json({
+      success: false,
+      error: 'Server transcription unavailable; falling back to browser speech recognition.',
+    });
+  } catch (err: any) {
+    console.error('Transcription error:', err);
+    res.status(500).json({ error: 'Audio transcription failed', details: err?.message });
   }
 });
 
@@ -586,6 +815,24 @@ function generateExpertRuleBasedDiagnosis(input: any) {
 
 function getSmartKnowledgeResponse(message: string, contextEquipment: any): string {
   const q = message.toLowerCase();
+
+  if (q.includes('rev 5') || q.includes('rev5') || q.includes('revision 5') || q.includes('automation system') || q.includes('sap') || q.includes('dax') || q.includes('power bi') || q.includes('nway')) {
+    return `### P&M Automation System – Revision 5 Summary & ERP Architecture
+
+**1. 28-Day Portfolio Baseline (NHAI-Road | Metro-Viaduct | Bridge-Project)**
+- **Fleet Availability**: **97.8%** (662.0 BD hrs across 30,240 avail hrs) | **Fleet Utilization**: **55.8%** (16,866.9 run hrs).
+- **Diesel & Cost**: **5,32,331 L** diesel @ ₹92/L | **Total Op Cost**: **₹5.17 Cr** (**₹3,063/Run Hr**) | Production: **1,61,104 Ton** & **1,39,761 Cum**.
+- **LCC Fleet Value**: **₹140.71 Cr** priced capital across 90 grouped assets (M001–M090 incl. high-rise tower crane/hoist/HP pump). Heavy dumpers M045–M047 flag **"Renting cheaper at this usage"** (₹1,36,128 own vs ₹1,30,000 dry rent).
+
+**2. Priority Attention Flags (7 Machines)**
+- **High Downtime**: M023 Metro Piling Rig (75.4% avail, 165 BD hrs), M012 Bridge Vibro Hammer (74.0% avail, 175 BD hrs).
+- **Fuel Over Norm**: M009 Bridge Excavator (+24.4% variance: 17.42 vs 14.00 L/hr norm).
+- **Battery Overdue**: M011 Sany 250T Crawler Crane at 103.3% (31m vs 30m) → **REPLACE NOW**.
+
+**3. SAP S/4HANA, Nway ERP & Power BI DAX**
+- **SAP Bindings**: \`IE01\` (Master_Fleet EQUNR), \`IK11\` (HMR/KMR counters), \`IW21\` (PM02 Breakdowns), \`MIGO 261\` (Diesel issues), \`ME21N/ML81N\` (Hired machinery), \`CN25\` (WBS production).
+- **Power BI Star Schema**: \`Fact_DailyLog\` joined to \`Dim_Fleet\`, \`Dim_Project\`, \`Dim_Date\`, \`Dim_Activity\` with 11 DAX measures ready inside the P&M Automation (Rev 5) module.`;
+  }
 
   if (q.includes('available') && (q.includes('productive') || q.includes('economically justified') || q.includes('budget') || q.includes('master economic') || q.includes('5 questions'))) {
     return `### Bridge P&M Cost & Performance Management System – The 5 Core Executive Questions
@@ -835,21 +1082,273 @@ async function startServer() {
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Plant and Machinery Server] Control Desk running on http://0.0.0.0:${PORT}`);
-    console.log(`[Plant and Machinery Server] Mode: ${isProd ? 'Production' : 'Development'}`);
-    console.log(`[Plant and Machinery Server] Gemini AI: ${ai ? 'ENABLED (gemini-3.8-flash)' : 'FALLBACK READY (No API key set)'}`);
+    console.log(`[PlantMitra Server] Control Desk running on http://0.0.0.0:${PORT}`);
+    console.log(`[PlantMitra Server] Mode: ${isProd ? 'Production' : 'Development'}`);
+    console.log(`[PlantMitra Server] Gemini AI: ${ai && ttsAi ? 'ENABLED (gemini-4-hydrogen + gemini-3.5-transcribe + gemini-3.8-flash-lite-tts)' : 'NO API KEY SET'}`);
+  });
+
+  // WebSocket Bridge for Low-Latency Gemini Live Audio-to-Audio Interface (/api/live)
+  const liveWss = new WebSocketServer({ noServer: true });
+
+  server.on('upgrade', (request, socket, head) => {
+    try {
+      const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/api/live') {
+        liveWss.handleUpgrade(request, socket, head, (ws) => {
+          liveWss.emit('connection', ws, request);
+        });
+      } else {
+        socket.destroy();
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
+
+  liveWss.on('connection', (clientWs: WebSocket, request) => {
+    if (!ai) {
+      clientWs.send(
+        JSON.stringify({
+          type: 'error',
+          message: 'Gemini Live API key is not configured on the server. Check Settings > Secrets.',
+        })
+      );
+      clientWs.close();
+      return;
+    }
+
+    const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+    const initialVoice = reqUrl.searchParams.get('voice') || 'Fenrir';
+    const initialOutputMode = reqUrl.searchParams.get('outputMode') || 'speaker';
+
+    let session: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
+    let sessionPromise: Promise<Awaited<ReturnType<typeof ai.live.connect>>> | null = null;
+    let isClosed = false;
+    const pendingInputs: Array<{ kind: 'audio'; data: string } | { kind: 'text'; text: string }> = [];
+
+    const connectLiveSession = (voiceName: string, audioOutputMode: string, equipmentContext?: any) => {
+      if (sessionPromise || isClosed || !ttsAi) return;
+
+      const allowedVoices = ['Fenrir', 'Puck', 'Charon', 'Kore', 'Zephyr'];
+      const safeVoice = allowedVoices.includes(voiceName) ? voiceName : 'Fenrir';
+
+      sessionPromise = ttsAi.live
+        .connect({
+          model: 'gemini-4-live',
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
+              },
+            },
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction: buildPlantMitraLiveInstruction(equipmentContext, audioOutputMode),
+          },
+          callbacks: {
+            onopen: () => {
+              if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: 'ready',
+                    model: 'gemini-4-live',
+                    voiceName: safeVoice,
+                    audioOutputMode,
+                  })
+                );
+              }
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
+
+              const content = message.serverContent;
+              if (content?.inputTranscription?.text) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: 'input_transcript',
+                    text: content.inputTranscription.text,
+                  })
+                );
+              }
+
+              if (content?.outputTranscription?.text) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: 'output_transcript',
+                    text: content.outputTranscription.text,
+                  })
+                );
+              }
+
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  clientWs.send(
+                    JSON.stringify({
+                      type: 'audio',
+                      data: part.inlineData.data,
+                    })
+                  );
+                }
+              }
+
+              if (content?.interrupted) {
+                clientWs.send(JSON.stringify({ type: 'interrupted' }));
+              }
+
+              if (content?.turnComplete) {
+                clientWs.send(JSON.stringify({ type: 'turn_complete' }));
+              }
+            },
+            onerror: (err: any) => {
+              console.error('[PlantMitra Live] Upstream Gemini Live error:', err?.message || err);
+              if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: 'error',
+                    message: err?.message || 'Gemini Live connection error',
+                  })
+                );
+              }
+            },
+            onclose: (ev: any) => {
+              if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+                clientWs.send(
+                  JSON.stringify({
+                    type: 'closed',
+                    reason: ev?.reason || 'Live session ended',
+                  })
+                );
+                clientWs.close();
+              }
+            },
+          },
+        })
+        .then((liveSession) => {
+          session = liveSession;
+          if (isClosed) {
+            try {
+              liveSession.close();
+            } catch (_) {}
+            return liveSession;
+          }
+          // Flush any early buffered audio/text chunks sent before handshake finished
+          while (pendingInputs.length > 0) {
+            const item = pendingInputs.shift()!;
+            if (item.kind === 'audio') {
+              liveSession.sendRealtimeInput({
+                audio: { data: item.data, mimeType: 'audio/pcm;rate=16000' },
+              });
+            } else {
+              liveSession.sendRealtimeInput({ text: item.text });
+            }
+          }
+          return liveSession;
+        })
+        .catch((err: any) => {
+          console.error('[PlantMitra Live] Failed to open Gemini Live session:', err?.message || err);
+          if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(
+              JSON.stringify({
+                type: 'error',
+                message: err?.message || 'Failed to connect to Gemini Live',
+              })
+            );
+            clientWs.close();
+          }
+          throw err;
+        });
+    };
+
+    // Fallback auto-connect if client streams audio directly without explicit setup message
+    const autoConnectTimer = setTimeout(() => {
+      if (!sessionPromise && !isClosed) {
+        connectLiveSession(initialVoice, initialOutputMode);
+      }
+    }, 350);
+
+    clientWs.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+
+        if (msg.type === 'setup') {
+          clearTimeout(autoConnectTimer);
+          connectLiveSession(
+            msg.voiceName || initialVoice,
+            msg.audioOutputMode || initialOutputMode,
+            msg.equipmentContext
+          );
+          return;
+        }
+
+        if (msg.type === 'audio' && typeof msg.data === 'string') {
+          if (!sessionPromise) {
+            connectLiveSession(initialVoice, initialOutputMode);
+          }
+          if (session) {
+            session.sendRealtimeInput({
+              audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } else {
+            pendingInputs.push({ kind: 'audio', data: msg.data });
+          }
+          return;
+        }
+
+        if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
+          if (!sessionPromise) {
+            connectLiveSession(initialVoice, initialOutputMode);
+          }
+          if (session) {
+            session.sendRealtimeInput({ text: msg.text.trim() });
+          } else {
+            pendingInputs.push({ kind: 'text', text: msg.text.trim() });
+          }
+          return;
+        }
+
+        if (msg.type === 'end') {
+          isClosed = true;
+          try {
+            session?.close();
+          } catch (_) {}
+          clientWs.close();
+        }
+      } catch (parseErr) {
+        console.warn('[PlantMitra Live] Ignored malformed client message:', parseErr);
+      }
+    });
+
+    clientWs.on('close', () => {
+      isClosed = true;
+      clearTimeout(autoConnectTimer);
+      if (session) {
+        try {
+          session.close();
+        } catch (_) {}
+        session = null;
+      } else if (sessionPromise) {
+        sessionPromise
+          .then((s) => {
+            try {
+              s.close();
+            } catch (_) {}
+          })
+          .catch(() => {});
+      }
+    });
   });
 
   let listenRetries = 0;
   server.on('error', (err: any) => {
     if (err.code === 'EADDRINUSE' && listenRetries < 15) {
       listenRetries += 1;
-      console.warn(`[Plant and Machinery Server] Port ${PORT} busy, retrying (${listenRetries}/15)...`);
+      console.warn(`[PlantMitra Server] Port ${PORT} busy, retrying (${listenRetries}/15)...`);
       setTimeout(() => {
         server.listen(PORT, '0.0.0.0');
       }, 300);
     } else {
-      console.error('[Plant and Machinery Server] Server error:', err);
+      console.error('[PlantMitra Server] Server error:', err);
       process.exit(1);
     }
   });
@@ -858,10 +1357,11 @@ async function startServer() {
   const shutdown = async () => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log('[Plant and Machinery Server] Graceful shutdown initiated...');
+    console.log('[PlantMitra Server] Graceful shutdown initiated...');
     const forceExitTimer = setTimeout(() => process.exit(0), 500);
     forceExitTimer.unref();
     try {
+      liveWss.close();
       server.closeAllConnections?.();
       server.close();
       if (viteServer) {

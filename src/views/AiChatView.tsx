@@ -13,9 +13,13 @@ import {
   Speaker,
   FileText,
   Loader2,
+  Mic,
+  MicOff,
+  AlertCircle,
+  Globe,
 } from 'lucide-react';
 import { Equipment } from '../types';
-import { voiceAgent, VoiceState } from '../utils/voiceAgent';
+import { voiceAgent, VoiceState, VoiceLanguage } from '../utils/voiceAgent';
 
 interface AiChatViewProps {
   equipmentList: Equipment[];
@@ -44,7 +48,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
 I specialize in **equipment diagnostics, PM schedules, breakdown workflows, fuel variance audits, and owned vs. hired costing** for highway, metro, bridge, and pipeline operations.
 
-Type your question below or click any prompt chip to get an answer in **Audio + Text** (or switch to **Text Only** anytime).`,
+Speak using the microphone button or type your question below to receive answers in **Audio + Text** (or switch to **Text Only** anytime).`,
       timestamp: 'Just now',
       source: 'plant-and-machinery-engine',
     },
@@ -115,13 +119,37 @@ Type your question below or click any prompt chip to get an answer in **Audio + 
     scrollToBottom();
   }, [messages, isTyping]);
 
+  const handleMicToggle = async () => {
+    if (voiceState.isListening) {
+      voiceAgent.stopListening();
+      return;
+    }
+
+    voiceAgent.unlockAudio();
+    if (voiceState.responseMode !== 'audio-text') {
+      voiceAgent.setResponseMode('audio-text');
+    }
+
+    await voiceAgent.startListening(
+      (text, isFinal) => {
+        setInputQuery(text);
+        if (isFinal && text.trim()) {
+          handleSend(text.trim());
+        }
+      },
+      () => {},
+      (err) => {
+        console.warn('Chat mic notice:', err);
+      }
+    );
+  };
+
   const handleSend = async (queryText?: string) => {
     const q = queryText || inputQuery;
     if (!q.trim() || isTyping) return;
 
-    // Synchronously unlock AudioContext, HTMLAudioElement, and speechSynthesis on user Send gesture
     voiceAgent.stop();
-    if (voiceState.responseMode === 'audio-text') {
+    if (voiceAgent.getState().responseMode === 'audio-text') {
       voiceAgent.unlockAudio();
     }
 
@@ -139,6 +167,7 @@ Type your question below or click any prompt chip to get an answer in **Audio + 
     try {
       const activeEq = equipmentList.find((e) => e.equipmentId === selectedEquipmentId) || equipmentList[0];
 
+      const activeLang = voiceAgent.getState().language;
       const res = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -149,10 +178,13 @@ Type your question below or click any prompt chip to get an answer in **Audio + 
             text: m.text,
           })),
           contextEquipment: activeEq,
+          language: activeLang,
+          voiceMode: false,
         }),
       });
 
       const data = await res.json();
+      const replyLang: VoiceLanguage = data.language || activeLang;
       const replyText = data.reply || 'Analysis completed with Plant & Machinery technical rules.';
 
       const aiMsgId = `ai-${Date.now()}`;
@@ -161,14 +193,13 @@ Type your question below or click any prompt chip to get an answer in **Audio + 
         sender: 'assistant',
         text: replyText,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        source: data.source || 'gemini-3.8-flash',
+        source: data.source || 'gemini-4-hydrogen',
       };
 
       setMessages((prev) => [...prev, aiMsg]);
 
-      // Automatically speak the answer aloud in Audio + Text mode
       if (voiceAgent.getState().responseMode === 'audio-text') {
-        voiceAgent.speak(replyText, { messageId: aiMsgId });
+        voiceAgent.speak(replyText, { messageId: aiMsgId, language: replyLang });
       }
     } catch (err) {
       console.error('Chat error:', err);
@@ -203,7 +234,7 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
             <div className="flex items-center space-x-2">
               <h1 className="text-lg font-black text-white">PLANT AND MACHINERY – AI Technical Assistant</h1>
               <span className="rounded bg-amber-500 text-slate-950 px-1.5 py-0.5 text-[9px] font-black uppercase">
-                Text + Audio Desk
+                Voice + Text
               </span>
             </div>
             <p className="text-[11px] text-slate-400">
@@ -213,6 +244,32 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-end lg:self-center">
+          {/* Voice & Reply Language Switcher */}
+          <div className="flex items-center rounded-xl bg-slate-950 p-0.5 border border-slate-800 text-[11px]">
+            <Globe className="h-3 w-3 text-amber-400 mx-1.5 shrink-0" />
+            {(
+              [
+                { id: 'auto', label: 'Auto' },
+                { id: 'bn-IN', label: 'বাংলা' },
+                { id: 'hi-IN', label: 'हिन्दी' },
+                { id: 'en-IN', label: 'EN' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => voiceAgent.setLanguage(opt.id)}
+                className={`px-2 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                  voiceState.language === opt.id
+                    ? 'bg-amber-500 text-slate-950'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           {/* Dual Response Mode Toggle Switch: "Audio + Text Reply" vs "Text Only" */}
           <div
             className="flex items-center rounded-xl bg-slate-950 p-0.5 border border-slate-800 text-xs"
@@ -260,7 +317,7 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
                   ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
-              title="Normal Speaking Mode (No Headphone Required) - Loudspeaker Gents Voice"
+              title="Normal Speaking Mode (No Headphone Required) - Boosted Loudspeaker Gents Voice"
             >
               <Speaker className="h-3.5 w-3.5" />
               <span className="hidden xl:inline">Normal Speaker</span>
@@ -280,7 +337,7 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
             </button>
           </div>
 
-          {/* Dedicated Audio + Text Assistant Modal Launcher */}
+          {/* Dedicated Voice & Audio Studio Launcher */}
           {onOpenVoiceAgent && (
             <button
               type="button"
@@ -289,10 +346,10 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
                 onOpenVoiceAgent();
               }}
               className="flex items-center space-x-1.5 rounded-lg bg-gradient-to-r from-amber-500 to-amber-600 px-3 py-1.5 text-xs font-bold text-slate-950 shadow-sm hover:from-amber-400 hover:to-amber-500 transition-all cursor-pointer"
-              title="Open Audio + Text Assistant Studio"
+              title="Open AI Voice & Audio Studio"
             >
               <Volume2 className="h-3.5 w-3.5 stroke-[2.5]" />
-              <span>Audio Studio</span>
+              <span>Voice Studio</span>
             </button>
           )}
 
@@ -304,7 +361,7 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
                 {
                   id: 'msg-reset',
                   sender: 'assistant',
-                  text: 'Conversation reset. Type your Plant & Machinery question below to continue.',
+                  text: 'Conversation reset. Speak or type your Plant & Machinery question below.',
                   timestamp: 'Just now',
                 },
               ]);
@@ -316,6 +373,26 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
           </button>
         </div>
       </div>
+
+      {/* Mic / Audio Diagnostic Banner if any error occurred */}
+      {(voiceState.micError || voiceState.audioError) && (
+        <div className="flex items-center justify-between rounded-xl border border-red-500/40 bg-red-950/60 px-3 py-2 text-xs text-red-200 shrink-0">
+          <div className="flex items-center space-x-2">
+            <AlertCircle className="h-4 w-4 text-red-400 shrink-0" />
+            <span>{voiceState.micError || voiceState.audioError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              voiceAgent.unlockAudio();
+              voiceAgent.speak('Speaker output test active.', { messageId: 'chat-speaker-test' });
+            }}
+            className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400 cursor-pointer shrink-0 ml-2"
+          >
+            Test Speaker
+          </button>
+        </div>
+      )}
 
       {/* Messages Thread Container */}
       <div className="flex-1 overflow-y-auto rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-4 shadow-inner">
@@ -371,7 +448,7 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
                     )}
                   </div>
 
-                  {/* Audio Playback Controls on Every AI Message Bubble: Play / Pause / Stop + Replay Audio */}
+                  {/* Audio Playback Controls on Every AI Message Bubble */}
                   {m.sender === 'assistant' && (
                     <div className="flex flex-wrap items-center gap-1.5">
                       {isThisLoading ? (
@@ -450,7 +527,6 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
                         </button>
                       )}
 
-                      {/* Always provide Replay Audio button on every AI message bubble */}
                       <button
                         type="button"
                         onClick={() => {
@@ -527,7 +603,7 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
         </div>
       </div>
 
-      {/* Text Chat Input Box & Send Button Only */}
+      {/* Voice Speak + Text Chat Input Box & Send Button */}
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -535,13 +611,47 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
         }}
         className="shrink-0 flex items-center space-x-2"
       >
-        <input
-          type="text"
-          value={inputQuery}
-          onChange={(e) => setInputQuery(e.target.value)}
-          placeholder="Type your Plant & Machinery question here..."
-          className="flex-1 rounded-xl border border-slate-700 bg-slate-900 px-4 py-3 text-xs text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500 transition-all"
-        />
+        <div className="relative flex-1 flex items-center">
+          <input
+            type="text"
+            value={inputQuery}
+            onChange={(e) => setInputQuery(e.target.value)}
+            placeholder={
+              voiceState.isListening
+                ? `Listening (${voiceState.micLevel}% signal)... Speak now and click Stop when done...`
+                : voiceState.isTranscribing
+                ? 'Transcribing your voice...'
+                : 'Type your Plant & Machinery question or click Mic to speak...'
+            }
+            className={`w-full rounded-xl border bg-slate-900 px-4 py-3 pr-12 text-xs text-white placeholder-slate-500 focus:outline-none transition-all ${
+              voiceState.isListening
+                ? 'border-red-500 ring-2 ring-red-500/25'
+                : 'border-slate-700 focus:border-amber-500 focus:ring-1 focus:ring-amber-500'
+            }`}
+          />
+
+          <button
+            type="button"
+            onClick={handleMicToggle}
+            disabled={isTyping || voiceState.isTranscribing}
+            className={`absolute right-2 p-1.5 rounded-lg transition-colors cursor-pointer ${
+              voiceState.isListening
+                ? 'bg-red-600 text-white animate-pulse'
+                : voiceState.isTranscribing
+                ? 'text-amber-400'
+                : 'text-slate-400 hover:bg-slate-800 hover:text-amber-400'
+            }`}
+            title={voiceState.isListening ? 'Stop speaking and send' : 'Speak question using microphone'}
+          >
+            {voiceState.isTranscribing ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : voiceState.isListening ? (
+              <MicOff className="h-4 w-4" />
+            ) : (
+              <Mic className="h-4 w-4" />
+            )}
+          </button>
+        </div>
 
         <button
           type="submit"

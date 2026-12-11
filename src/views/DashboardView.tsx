@@ -12,8 +12,12 @@ import {
   ChevronRight,
   ShieldAlert,
   Volume2,
+  Mic,
+  MicOff,
+  Loader2,
 } from 'lucide-react';
 import { Equipment, BreakdownRecord, PmRecord, FuelEntry, KpiMetric } from '../types';
+import { voiceAgent, VoiceState } from '../utils/voiceAgent';
 
 interface DashboardViewProps {
   equipment: Equipment[];
@@ -37,6 +41,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onNavigate,
 }) => {
   const [quickProblemText, setQuickProblemText] = useState('');
+  const [voiceState, setVoiceState] = useState<VoiceState>(voiceAgent.getState());
+
+  React.useEffect(() => {
+    const unsub = voiceAgent.subscribe((state) => setVoiceState(state));
+    return () => unsub();
+  }, []);
+
+  const handleMicClick = () => {
+    voiceAgent.unlockAudio();
+    if (voiceState.isListening) {
+      voiceAgent.stopListening();
+    } else {
+      voiceAgent.startListening((transcript: string) => {
+        if (transcript.trim()) {
+          setQuickProblemText(transcript.trim());
+        }
+      });
+    }
+  };
 
   // Quick stats
   const totalCount = equipment.length;
@@ -50,6 +73,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   );
 
   const handleAnalyzeClick = () => {
+    voiceAgent.unlockAudio();
     if (quickProblemText.trim()) {
       onOpenDiagnosticWithQuery(quickProblemText);
     } else {
@@ -131,13 +155,23 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        <button
-          onClick={() => onNavigate('bridge-pm-control')}
-          className="flex items-center justify-center space-x-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-md shadow-amber-500/20 hover:from-amber-400 hover:to-amber-500 transition-all cursor-pointer shrink-0"
-        >
-          <span>Open Master Economic Model</span>
-          <ArrowRight className="h-4 w-4 stroke-[2.5]" />
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            onClick={() => onNavigate('pm-automation-rev5')}
+            className="flex items-center justify-center space-x-2 rounded-xl border border-cyan-500/50 bg-cyan-950/60 px-4 py-2.5 text-xs font-bold text-cyan-300 hover:bg-cyan-900/70 transition-all cursor-pointer"
+          >
+            <span>P&M Automation (Rev 5)</span>
+            <ArrowRight className="h-4 w-4 stroke-[2.5]" />
+          </button>
+
+          <button
+            onClick={() => onNavigate('bridge-pm-control')}
+            className="flex items-center justify-center space-x-2 rounded-xl bg-gradient-to-r from-amber-500 to-amber-600 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-md shadow-amber-500/20 hover:from-amber-400 hover:to-amber-500 transition-all cursor-pointer"
+          >
+            <span>Open Master Economic Model</span>
+            <ArrowRight className="h-4 w-4 stroke-[2.5]" />
+          </button>
+        </div>
       </div>
 
       {/* LARGE KPI CARDS GRID */}
@@ -349,9 +383,36 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               value={quickProblemText}
               onChange={(e) => setQuickProblemText(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleAnalyzeClick()}
-              placeholder="Describe your equipment problem or fault code here..."
-              className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3.5 text-sm font-medium text-white placeholder-slate-500 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 focus:outline-none transition-all shadow-inner"
+              placeholder={
+                voiceState.isListening
+                  ? 'Listening... speak your equipment problem now'
+                  : voiceState.isTranscribing
+                  ? 'Converting your speech to text...'
+                  : 'Speak or describe your equipment problem / fault code here...'
+              }
+              className="w-full rounded-xl border border-slate-700 bg-slate-950 pl-4 pr-12 py-3.5 text-sm font-medium text-white placeholder-slate-500 focus:border-amber-500 focus:ring-1 focus:ring-amber-500 focus:outline-none transition-all shadow-inner"
             />
+            <button
+              type="button"
+              onClick={handleMicClick}
+              disabled={voiceState.isTranscribing}
+              title={voiceState.isListening ? 'Stop Voice Recording' : 'Speak Equipment Problem'}
+              className={`absolute right-2 flex h-9 w-9 items-center justify-center rounded-lg transition-all cursor-pointer ${
+                voiceState.isListening
+                  ? 'bg-red-600 text-white animate-pulse shadow-md shadow-red-600/30'
+                  : voiceState.isTranscribing
+                  ? 'bg-amber-500/20 text-amber-400'
+                  : 'bg-slate-800 text-amber-400 hover:bg-amber-500 hover:text-slate-950'
+              }`}
+            >
+              {voiceState.isTranscribing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : voiceState.isListening ? (
+                <MicOff className="h-4 w-4" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
           </div>
           <button
             onClick={handleAnalyzeClick}
@@ -361,6 +422,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <span>ANALYZE WITH PLANT & MACHINERY AI</span>
           </button>
         </div>
+        {voiceState.micError && (
+          <p className="mt-2 text-xs text-red-300 bg-red-950/60 border border-red-800/70 rounded-lg px-3 py-1.5">
+            {voiceState.micError}
+          </p>
+        )}
 
         {/* Pre-canned Suggestions */}
         <div className="mt-3.5 flex flex-wrap items-center gap-2">

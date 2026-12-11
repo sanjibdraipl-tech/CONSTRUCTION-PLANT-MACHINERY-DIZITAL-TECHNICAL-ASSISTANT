@@ -324,6 +324,7 @@ export interface DocumentItem {
   project?: string;
   tags: string[];
   isKnowledgeBaseSource?: boolean;
+  fileUrl?: string;
 }
 
 export interface KpiMetric {

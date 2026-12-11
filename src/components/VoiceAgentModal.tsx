@@ -1,12 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
+  Mic,
+  MicOff,
   Volume2,
   VolumeX,
   Play,
   Pause,
   RotateCcw,
   Square,
-  Radio,
   Settings2,
   X,
   Headphones,
@@ -16,8 +17,13 @@ import {
   FileText,
   User,
   Loader2,
+  AlertCircle,
+  Globe,
+  Brain,
+  MessageSquareText,
+  ArrowRight,
 } from 'lucide-react';
-import { voiceAgent, VoiceState, AudioOutputMode } from '../utils/voiceAgent';
+import { voiceAgent, VoiceState, AudioOutputMode, VoiceLanguage } from '../utils/voiceAgent';
 import { Equipment } from '../types';
 
 interface VoiceAgentModalProps {
@@ -33,11 +39,35 @@ interface VoiceTurn {
   sender: 'user' | 'assistant';
   text: string;
   timestamp: string;
-  audioGenerated?: boolean;
-  projectVertical?: string;
+  language?: VoiceLanguage;
+  viaVoice?: boolean;
 }
 
 type ProjectCategory = 'nhai-road' | 'metro-tunnel' | 'bridge-making' | 'pipeline';
+type PipelineStage = 'idle' | 'mic' | 'stt' | 'llm' | 'tts';
+
+const LANGUAGE_OPTIONS: { id: VoiceLanguage; label: string; testPhrase: string }[] = [
+  {
+    id: 'auto',
+    label: 'Auto',
+    testPhrase: 'নমস্কার! PlantMitra স্পিকার চালু আছে। আপনি বাংলা, हिन्दी বা English-এ প্রশ্ন করুন।',
+  },
+  {
+    id: 'bn-IN',
+    label: 'বাংলা',
+    testPhrase: 'নমস্কার! আমি PlantMitra। আপনার স্পিকার ঠিকমতো কাজ করছে। এখন যেকোনো মেশিন সম্পর্কে বাংলায় প্রশ্ন করুন।',
+  },
+  {
+    id: 'hi-IN',
+    label: 'हिन्दी',
+    testPhrase: 'नमस्ते! मैं PlantMitra हूँ। आपका स्पीकर सही काम कर रहा है। अब किसी भी मशीन के बारे में हिन्दी में पूछें।',
+  },
+  {
+    id: 'en-IN',
+    label: 'English',
+    testPhrase: 'Hello! I am PlantMitra. Your speaker output is working clearly. Ask any construction machinery question now.',
+  },
+];
 
 export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
   isOpen,
@@ -47,48 +77,76 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
 }) => {
   const [voiceState, setVoiceState] = useState<VoiceState>(voiceAgent.getState());
   const [inputText, setInputText] = useState('');
+  const [liveTranscript, setLiveTranscript] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [selectedVoice, setSelectedVoice] = useState(voiceState.voiceName || 'Fenrir');
   const [outputMode, setOutputMode] = useState<AudioOutputMode>(voiceState.audioOutputMode || 'speaker');
+  const [language, setLanguage] = useState<VoiceLanguage>(voiceState.language || 'auto');
   const [speedRate, setSpeedRate] = useState(voiceState.speedRate || 1.0);
   const [showSettings, setShowSettings] = useState(false);
   const [selectedProjectCategory, setSelectedProjectCategory] = useState<ProjectCategory>('nhai-road');
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const conversationRef = useRef<VoiceTurn[]>([]);
 
   const [conversation, setConversation] = useState<VoiceTurn[]>([
     {
       id: 'turn-welcome',
       sender: 'assistant',
-      text: 'Namaste! I am your Senior Chief P&M AI Assistant. I specialize in NHAI Highways, Metro Rail Viaducts, TBM Tunneling, Bridge Heavy Piling, and Cross-Country Pipelines. Type your question below or pick a prompt to receive both written guidance and spoken audio answers.',
+      text: 'নমস্কার / Namaste! I am PlantMitra — your AI Voice Assistant for Indian Construction Plant & Machinery.\n\nTap the microphone and speak in বাংলা, हिन्दी, or English. Your voice is converted to text, understood by Gemini AI, and answered aloud on your speaker.',
       timestamp: 'Just now',
-      audioGenerated: false,
+      language: 'auto',
     },
   ]);
+
+  useEffect(() => {
+    conversationRef.current = conversation;
+  }, [conversation]);
 
   useEffect(() => {
     const unsubscribe = voiceAgent.subscribe((state) => {
       setVoiceState(state);
       setOutputMode(state.audioOutputMode);
       setSelectedVoice(state.voiceName);
+      setLanguage(state.language);
     });
     return () => unsubscribe();
   }, []);
 
   useEffect(() => {
+    if (!isOpen) {
+      voiceAgent.stopListening();
+      voiceAgent.stop();
+      setLiveTranscript('');
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [conversation, voiceState.isPlaying]);
+  }, [conversation, liveTranscript, isProcessing, voiceState.isPlaying, voiceState.isTranscribing]);
 
   if (!isOpen) return null;
 
   const currentEquipment = equipmentList.find((e) => e.equipmentId === selectedEquipmentId) || equipmentList[0];
 
-  const handleUserTextQuery = async (queryText?: string) => {
+  const activeStage: PipelineStage = voiceState.isListening
+    ? 'mic'
+    : voiceState.isTranscribing
+    ? 'stt'
+    : isProcessing
+    ? 'llm'
+    : voiceState.isLoading || voiceState.isPlaying
+    ? 'tts'
+    : 'idle';
+
+  const handleUserQuery = async (queryText?: string, viaVoice = false) => {
     const q = (queryText ?? inputText).trim();
     if (!q || isProcessing) return;
 
-    // Synchronously unlock AudioContext, HTMLAudioElement, and speechSynthesis on user Send/Click gesture
+    const currentState = voiceAgent.getState();
+    const activeLang = currentState.language;
+
     voiceAgent.stop();
-    if (voiceState.responseMode === 'audio-text') {
+    if (currentState.responseMode === 'audio-text') {
       voiceAgent.unlockAudio();
     }
 
@@ -97,9 +155,13 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
       sender: 'user',
       text: q,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      language: activeLang,
+      viaVoice,
     };
 
-    setConversation((prev) => [...prev, userTurn]);
+    const nextHistory = [...conversationRef.current, userTurn];
+    setConversation(nextHistory);
+    setLiveTranscript('');
     if (!queryText) setInputText('');
     setIsProcessing(true);
 
@@ -109,16 +171,25 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: q,
-          conversationHistory: conversation.map((c) => ({
+          conversationHistory: conversationRef.current.slice(-10).map((c) => ({
             role: c.sender === 'user' ? 'user' : 'model',
             text: c.text,
           })),
           contextEquipment: currentEquipment,
+          language: activeLang,
+          voiceMode: currentState.responseMode === 'audio-text',
         }),
       });
 
       const data = await res.json();
-      const replyText = data.reply || 'Analysis completed with Plant and Machinery technical rules.';
+      const replyLang: VoiceLanguage = data.language || activeLang;
+      const replyText =
+        data.reply ||
+        (activeLang === 'bn-IN'
+          ? 'দুঃখিত, এই মুহূর্তে উত্তর তৈরি করা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।'
+          : activeLang === 'hi-IN'
+          ? 'माफ़ कीजिए, अभी उत्तर तैयार नहीं हो सका। कृपया दोबारा प्रयास करें।'
+          : 'Unable to generate a response right now. Please try again.');
 
       const aiTurnId = `ai-${Date.now()}`;
       const aiTurn: VoiceTurn = {
@@ -126,7 +197,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
         sender: 'assistant',
         text: replyText,
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        audioGenerated: voiceAgent.getState().responseMode === 'audio-text',
+        language: replyLang,
       };
 
       setConversation((prev) => [...prev, aiTurn]);
@@ -135,8 +206,9 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
       if (voiceAgent.getState().responseMode === 'audio-text') {
         await voiceAgent.speak(replyText, {
           messageId: aiTurnId,
-          voiceName: selectedVoice,
-          outputMode,
+          voiceName: currentState.voiceName,
+          outputMode: currentState.audioOutputMode,
+          language: replyLang,
         });
       }
     } catch (err) {
@@ -144,7 +216,12 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
       setIsProcessing(false);
       const fallbackId = `ai-err-${Date.now()}`;
       const fallbackText =
-        'Engineering observation: Hydraulic pressure or mechanical stall detected. Isolate battery master switch and apply Lockout Tagout before opening access doors.';
+        activeLang === 'bn-IN'
+          ? 'সার্ভারের সাথে সংযোগ করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+          : activeLang === 'hi-IN'
+          ? 'सर्वर से कनेक्ट करने में समस्या हुई। कृपया दोबारा प्रयास करें।'
+          : 'Connection issue while contacting the assistant. Please check your connection and try again.';
+
       setConversation((prev) => [
         ...prev,
         {
@@ -152,16 +229,49 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
           sender: 'assistant',
           text: fallbackText,
           timestamp: 'Now',
+          language: activeLang,
         },
       ]);
+
       if (voiceAgent.getState().responseMode === 'audio-text') {
         voiceAgent.speak(fallbackText, {
           messageId: fallbackId,
-          voiceName: selectedVoice,
-          outputMode,
+          voiceName: currentState.voiceName,
+          outputMode: currentState.audioOutputMode,
+          language: activeLang,
         });
       }
     }
+  };
+
+  const handleMicToggle = async () => {
+    if (voiceState.isListening) {
+      voiceAgent.stopListening();
+      return;
+    }
+
+    if (voiceState.isTranscribing || isProcessing) return;
+
+    voiceAgent.stop();
+    voiceAgent.unlockAudio();
+    if (voiceState.responseMode !== 'audio-text') {
+      voiceAgent.setResponseMode('audio-text');
+    }
+
+    setLiveTranscript('');
+
+    await voiceAgent.startListening(
+      (transcript, isFinal) => {
+        setLiveTranscript(transcript);
+        if (isFinal && transcript.trim()) {
+          handleUserQuery(transcript.trim(), true);
+        }
+      },
+      () => {},
+      (err) => {
+        console.warn('Voice capture notice:', err);
+      }
+    );
   };
 
   const handleOutputModeChange = (mode: AudioOutputMode) => {
@@ -169,132 +279,168 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
     voiceAgent.setAudioOutputMode(mode);
   };
 
-  const projectPrompts: Record<ProjectCategory, { title: string; prompts: { text: string; sub: string }[] }> = {
+  const handleLanguageChange = (lang: VoiceLanguage) => {
+    setLanguage(lang);
+    voiceAgent.setLanguage(lang);
+  };
+
+  const handleTestSpeaker = () => {
+    voiceAgent.unlockAudio();
+    const chosen = LANGUAGE_OPTIONS.find((l) => l.id === language) || LANGUAGE_OPTIONS[0];
+    voiceAgent.speak(chosen.testPhrase, {
+      messageId: 'speaker-test',
+      voiceName: selectedVoice,
+      outputMode,
+      language: language === 'auto' ? 'bn-IN' : language,
+      forceRefresh: true,
+    });
+  };
+
+  const pipelineSteps: { id: Exclude<PipelineStage, 'idle'>; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [
+    { id: 'mic', label: '1. Microphone', sub: 'বাংলা / हिन्दी / EN', icon: Mic },
+    { id: 'stt', label: '2. Voice → Text', sub: 'Speech Recognition', icon: MessageSquareText },
+    { id: 'llm', label: '3. Gemini AI', sub: 'Understands & Replies', icon: Brain },
+    { id: 'tts', label: '4. Answer → Voice', sub: 'Text-to-Speech', icon: Volume2 },
+  ];
+
+  const projectPrompts: Record<ProjectCategory, { prompts: { text: string; sub: string }[] }> = {
     'nhai-road': {
-      title: '🛣️ NHAI Road & Expressways',
       prompts: [
         {
-          text: 'Vögele Super 1800-3 sensor paver electric screed heating fault and cold spots during bituminous laydown',
-          sub: 'Electric screed plate temp (165°C), Niveltronic 3D ski sensor calibration',
+          text: 'এক্সকাভেটর বেশি ডিজেল খাচ্ছে কেন এবং কী কী চেক করতে হবে?',
+          sub: 'বাংলা প্রশ্ন • Diesel variance, air/fuel filter, injector & relief valve check',
         },
         {
-          text: 'Apollo HMP 160 TPH burner flame sensor trip and baghouse differential pressure exceeding 150 mm WC',
-          sub: 'Heavy oil preheating (105°C), pulse jet purge valve, aggregate moisture audit',
+          text: 'Vögele Super 1800-3 sensor paver electric screed heating fault during bituminous laydown',
+          sub: 'Screed plate temp (165°C), Niveltronic 3D ski sensor calibration',
         },
         {
-          text: 'Hamm 311 compactor vibration frequency drop and hydraulic travel drive chattering at high amplitude',
+          text: 'Hot Mix Plant 160 TPH का burner बार-बार trip हो रहा है, क्या जांच करें?',
+          sub: 'हिन्दी प्रश्न • Flame sensor, heavy oil preheat (105°C), baghouse ΔP',
+        },
+        {
+          text: 'Hamm 311 compactor vibration frequency drop at high amplitude',
           sub: 'Exciter shaft bearing lubrication, 30/40 Hz hydraulic motor relief pressure',
-        },
-        {
-          text: 'Wirtgen W100H cold milling machine drum cutter stalling and excessive carbide pick wear on wearing course',
-          sub: 'Milling drum water spray pressure (3.5 bar), pick rotation check, conveyor speed',
         },
       ],
     },
     'metro-tunnel': {
-      title: '🚇 Metro Viaduct & TBM Tunneling',
       prompts: [
         {
-          text: 'Herrenknecht EPB TBM cutterhead torque overload (>1200 kNm) in mixed quartzite and hard rock strata',
-          sub: 'Foam Expansion Ratio (FER 11), cutter ring wear inspection, chamber pressure (2.2 bar)',
+          text: 'Herrenknecht EPB TBM cutterhead torque overload (>1200 kNm) in mixed rock strata',
+          sub: 'Foam Expansion Ratio (FER 11), cutter ring wear, chamber pressure (2.2 bar)',
         },
         {
-          text: 'Segment Launching Girder SLG-50 twin 75T hoist winch brake differential slip while lifting precast U-girder',
-          sub: 'Winch disc brake holding test, load cell sync (<5%), safety pawl engagement',
+          text: 'Segment Launching Girder SLG-50 twin 75T hoist winch brake differential slip',
+          sub: 'Winch disc brake holding test, load cell sync (<5%), safety pawl',
         },
         {
-          text: 'TBM tail skin grease sealing pressure drop and bi-component annular grout leakage into tunnel invert',
-          sub: 'Grease pump delivery pressure (4 bar), wire brush seal inspection, grout gel time (12s)',
+          text: 'মেট্রো টানেলের TBM টেইল স্কিন গ্রিস প্রেসার কমে গেলে কী করণীয়?',
+          sub: 'বাংলা প্রশ্ন • Grease pump pressure (4 bar), wire brush seal, grout gel time',
         },
         {
-          text: 'Elevated metro pier segment handling gantry crane trolley rail deflection and limit switch malfunction',
-          sub: 'Rail alignment tolerance, storm brake anchor engagement, hoist overload limit',
+          text: 'Elevated metro pier segment gantry crane trolley rail deflection and limit switch fault',
+          sub: 'Rail alignment tolerance, storm brake anchor, hoist overload limit',
         },
       ],
     },
     'bridge-making': {
-      title: '🌉 River Bridge & Heavy Piling',
       prompts: [
         {
-          text: 'Is the machine available, productive, fuel-efficient, economically justified, and costing within the approved budget?',
-          sub: 'The 5 Core Executive Questions & Master P&M Economic Model conversion chain',
+          text: 'পাইলিং রিগের কেলি বার ৩৮ মিটার গভীরতায় শক্ত পাথরে আটকে যাচ্ছে, সমাধান কী?',
+          sub: 'বাংলা প্রশ্ন • Rotary head torque (280 kNm), mast relief, polymer mud sand <1.5%',
         },
         {
-          text: 'Calculate bridge piling machinery budget from BOQ (300 piles × 35m = 10,500m total drilling)',
-          sub: 'BOQ quantity-first fleet requirement (1.2 rigs), 6-part budget structure, and ₹/m cost',
+          text: 'Calculate bridge piling machinery budget from BOQ (300 piles × 35m = 10,500m)',
+          sub: 'BOQ-first rig count (1.2 rigs), 6-part budget structure, and ₹/m cost',
         },
         {
-          text: 'Bauer BG28 rotary piling rig Kelly bar stalling at 38m depth during hard rock socketing in riverbed',
-          sub: 'Rotary head stall torque (280 kNm), mast cylinder relief, polymer mud sand content (<1.5%)',
+          text: '250T crawler crane का LMI anti-two-block sensor barge पर trip हो रहा है',
+          sub: 'हिन्दी प्रश्न • Pontoon heel angle (<1.5°), boom angle transducer, SWL limit',
         },
         {
-          text: 'Kobelco CKE2500 250T crawler crane Load Moment Indicator anti-two-block sensor trip on marine barge',
-          sub: 'Pontoon heel angle (<1.5 deg), boom angle transducer calibration, safe working load limit',
-        },
-        {
-          text: 'Freyssinet multi-strand hydraulic post-tensioning jack elongation variance exceeding ±5% design limit',
-          sub: 'Jack calibration deadweight test, duct friction loss calculation, strand slip check',
+          text: 'Freyssinet multi-strand prestressing jack elongation variance exceeding ±5%',
+          sub: 'Jack calibration deadweight test, duct friction loss, strand slip check',
         },
       ],
     },
     pipeline: {
-      title: '🛢️ Cross-Country Pipelines',
       prompts: [
         {
-          text: 'Caterpillar 572R side boom winch hydraulic brake slip under 24-ton 36-inch pipe section stringing load',
-          sub: 'Winch wet disc brake holding test, counterweight hydraulic extension, cradle sync (200mm)',
+          text: 'Caterpillar 572R side boom winch hydraulic brake slip under 24T pipe load',
+          sub: 'Wet disc brake holding test, counterweight extension, cradle sync',
         },
         {
-          text: 'Vermeer D220x300 HDD rig pullback pressure spike and 1200 LPM bentonite mud flow loss under riverbed',
-          sub: 'Downhole drill pipe mud circulation, annular velocity, reamer torque limit (40,000 Nm)',
+          text: 'Vermeer HDD rig pullback pressure spike and bentonite mud loss under riverbed',
+          sub: 'Downhole mud circulation (1200 LPM), annular velocity, reamer torque',
         },
         {
-          text: 'CRC Evans 48-inch hydraulic pipe bending machine internal mandrel hydraulic expansion seal leakage',
-          sub: 'Mandrel wedge expansion pressure (210 bar), cold bend ovality check (<2.5% dia)',
+          text: 'পাইপলাইনের ২৪ ঘণ্টার হাইড্রোস্ট্যাটিক টেস্টে প্রেসার কমে গেলে কীভাবে লিক খুঁজব?',
+          sub: 'বাংলা প্রশ্ন • 1.5x MAOP holding test, temp-pressure log, pigging check',
         },
         {
-          text: 'GAIL 36-inch cross-country pipeline 24-hour hydrostatic test pressure drop and leak detection sequence',
-          sub: '1.5x MAOP holding test (145 bar), temperature-pressure differential log, pigging run',
+          text: 'CRC Evans 48-inch hydraulic pipe bending machine mandrel seal leakage',
+          sub: 'Mandrel expansion pressure (210 bar), cold bend ovality (<2.5% dia)',
         },
       ],
     },
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4 animate-in fade-in duration-200">
-      <div className="relative flex flex-col w-full max-w-5xl max-h-[92vh] rounded-3xl border border-amber-500/40 bg-gradient-to-b from-slate-900 via-slate-950 to-slate-950 shadow-2xl shadow-amber-500/10 overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-3 sm:p-4 animate-in fade-in duration-200">
+      <div className="relative flex flex-col w-full max-w-5xl max-h-[93vh] rounded-3xl border border-amber-500/40 bg-gradient-to-b from-slate-900 via-slate-950 to-slate-950 shadow-2xl shadow-amber-500/10 overflow-hidden">
         {/* Top Header */}
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between border-b border-slate-800 px-6 py-4 bg-slate-900/90 gap-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between border-b border-slate-800 px-5 py-3.5 bg-slate-900/90 gap-3">
           <div className="flex items-center space-x-3">
-            <div className="relative flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-500 via-orange-500 to-amber-600 text-slate-950 shadow-lg shadow-amber-500/30">
-              {voiceState.responseMode === 'text-only' ? (
-                <FileText className="h-6 w-6 stroke-[2.5]" />
+            <div className="relative flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-500 via-orange-500 to-amber-600 text-slate-950 shadow-lg shadow-amber-500/30 shrink-0">
+              {voiceState.isListening ? (
+                <Mic className="h-5 w-5 stroke-[2.5] animate-pulse" />
+              ) : voiceState.responseMode === 'text-only' ? (
+                <FileText className="h-5 w-5 stroke-[2.5]" />
               ) : outputMode === 'headphone' ? (
-                <Headphones className="h-6 w-6 stroke-[2.5]" />
+                <Headphones className="h-5 w-5 stroke-[2.5]" />
               ) : (
-                <Speaker className="h-6 w-6 stroke-[2.5]" />
+                <Speaker className="h-5 w-5 stroke-[2.5]" />
               )}
-              {voiceState.isPlaying && (
-                <span className="absolute -top-1 -right-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500 ring-2 ring-slate-950 animate-pulse" />
+              {(voiceState.isListening || voiceState.isPlaying) && (
+                <span className="absolute -top-1 -right-1 flex h-3 w-3 rounded-full bg-emerald-500 ring-2 ring-slate-950 animate-pulse" />
               )}
             </div>
             <div>
-              <div className="flex items-center space-x-2">
-                <h2 className="text-base font-black tracking-wide text-white">
-                  PLANT AND MACHINERY – AI Audio & Text Desk
-                </h2>
-                <span className="rounded-full bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 text-[10px] font-bold text-amber-400 uppercase tracking-wider">
-                  Text Input • Audio + Text Reply
-                </span>
-              </div>
-              <p className="text-xs text-slate-400">
-                NHAI Highways • Metro Viaduct & TBM Tunnels • River Bridges • Cross-Country Pipelines
+              <h2 className="text-sm sm:text-base font-black tracking-wide text-white">
+                PLANTMITRA Voice Agent
+              </h2>
+              <p className="text-[11px] text-slate-400">
+                বাংলা • हिन्दी • English &nbsp;|&nbsp; Mic → Speech Recognition → Gemini AI → Voice Output
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Dual Response Mode Toggle Switch */}
+            {/* Language Switcher: Auto / বাংলা / हिन्दी / English */}
+            <div
+              className="flex items-center rounded-xl bg-slate-950 p-1 border border-slate-800 text-xs"
+              role="group"
+              aria-label="Voice Language"
+            >
+              <Globe className="h-3.5 w-3.5 text-amber-400 mx-1.5 shrink-0" />
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => handleLanguageChange(opt.id)}
+                  className={`px-2 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
+                    language === opt.id
+                      ? 'bg-amber-500 text-slate-950 shadow-sm'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Dual Response Mode Toggle */}
             <div className="flex items-center rounded-xl bg-slate-950 p-1 border border-slate-800 text-xs">
               <button
                 type="button"
@@ -302,71 +448,80 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                   voiceAgent.unlockAudio();
                   voiceAgent.setResponseMode('audio-text');
                 }}
-                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                   voiceState.responseMode === 'audio-text'
-                    ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-500/25'
+                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Speak every answer aloud and show text on screen"
+                title="Speak replies aloud and show text"
               >
-                <Volume2 className="h-3.5 w-3.5 stroke-[2.5]" />
-                <span>Audio + Text Reply</span>
+                <Volume2 className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Audio + Text</span>
               </button>
               <button
                 type="button"
                 onClick={() => voiceAgent.setResponseMode('text-only')}
-                className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                   voiceState.responseMode === 'text-only'
-                    ? 'bg-slate-200 text-slate-950 shadow-md'
+                    ? 'bg-slate-200 text-slate-950'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Silent text-only chat when quiet reading is needed"
+                title="Silent text-only replies"
               >
-                <FileText className="h-3.5 w-3.5 stroke-[2.5]" />
-                <span>Text Only</span>
+                <FileText className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Text Only</span>
               </button>
             </div>
 
-            {/* Audio Output Tuning Switcher (Normal Speaker vs Headphone) */}
+            {/* Speaker vs Headphone Switcher */}
             <div className="flex items-center rounded-xl bg-slate-950 p-1 border border-slate-800 text-xs">
               <button
                 type="button"
                 onClick={() => handleOutputModeChange('speaker')}
-                className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                className={`flex items-center space-x-1 px-2 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                   outputMode === 'speaker'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Normal Speaking Mode (No Headphone Required) - Loudspeaker Gents Voice"
+                title="Normal Speaker Mode (No Headphone) - Boosted Loudspeaker"
               >
                 <Speaker className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Normal Speaker</span>
+                <span className="hidden md:inline">Speaker</span>
               </button>
-
               <button
                 type="button"
                 onClick={() => handleOutputModeChange('headphone')}
-                className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg font-bold transition-all cursor-pointer ${
+                className={`flex items-center space-x-1 px-2 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                   outputMode === 'headphone'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Headphone Mode - Studio Crisp Gents Voice"
+                title="Headphone Mode - Crisp Close-Mic Gents Voice"
               >
                 <Headphones className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Headphone</span>
+                <span className="hidden md:inline">Headphone</span>
               </button>
             </div>
 
             <button
               type="button"
+              onClick={handleTestSpeaker}
+              className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/20 flex items-center space-x-1 cursor-pointer"
+              title="Test speaker output in selected language"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Test Speaker</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setShowSettings(!showSettings)}
-              className={`rounded-xl border p-2 text-xs font-semibold flex items-center transition-colors cursor-pointer ${
+              className={`rounded-xl border p-1.5 transition-colors cursor-pointer ${
                 showSettings
                   ? 'border-amber-500 bg-amber-500/10 text-amber-400'
                   : 'border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700'
               }`}
-              title="Audio Engine Settings"
+              title="Voice Settings"
             >
               <Settings2 className="h-4 w-4" />
             </button>
@@ -374,22 +529,24 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
             <button
               type="button"
               onClick={() => {
+                voiceAgent.stopListening();
                 voiceAgent.stop();
                 onClose();
               }}
-              className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
+              className="rounded-xl border border-slate-800 bg-slate-900 p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
+              title="Close Voice Agent"
             >
               <X className="h-4 w-4" />
             </button>
           </div>
         </div>
 
-        {/* Audio Engine Settings Panel */}
+        {/* Voice Settings Drawer */}
         {showSettings && (
-          <div className="border-b border-slate-800 bg-slate-900/95 px-6 py-4 text-xs grid grid-cols-1 sm:grid-cols-2 gap-4 animate-in slide-in-from-top duration-200">
+          <div className="border-b border-slate-800 bg-slate-900/95 px-6 py-4 text-xs grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-[11px] font-bold text-slate-400 uppercase mb-1">
-                Gents Voice Persona (Gemini 3.8 Studio)
+                Voice Persona (Gents / Studio)
               </label>
               <select
                 value={selectedVoice}
@@ -399,17 +556,17 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 }}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200 focus:outline-none focus:border-amber-500 font-medium"
               >
-                <option value="Fenrir">👨‍💼 Fenrir (Senior Chief P&M Engineer - Recommended Gents Voice)</option>
-                <option value="Puck">👷 Puck (Dynamic Field Site Manager - Loud & Clear Gents Voice)</option>
-                <option value="Charon">🔬 Charon (Deep Technical Specialist - Analytical Gents Voice)</option>
-                <option value="Zephyr">⚡ Zephyr (Smooth Field Advisor - Balanced Gents Voice)</option>
-                <option value="Kore">👩‍💼 Kore (Senior Technical Advisor - Studio Female Voice)</option>
+                <option value="Fenrir">Fenrir (Senior Chief P&amp;M Engineer — Gents, Default)</option>
+                <option value="Puck">Puck (Field Site Manager — Clear &amp; Loud Gents)</option>
+                <option value="Charon">Charon (Deep Technical Specialist — Gents)</option>
+                <option value="Zephyr">Zephyr (Balanced Field Advisor — Gents)</option>
+                <option value="Kore">Kore (Senior Technical Advisor — Female)</option>
               </select>
             </div>
 
             <div>
               <label className="block text-[11px] font-bold text-slate-400 uppercase mb-1">
-                Playback Speed ({speedRate}x)
+                Speaking Speed ({speedRate.toFixed(2)}x)
               </label>
               <input
                 type="range"
@@ -425,93 +582,113 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 className="w-full accent-amber-500 cursor-pointer"
               />
               <div className="flex justify-between text-[10px] text-slate-500 mt-0.5">
-                <span>0.8x (Deliberate Site Walkthrough)</span>
+                <span>0.8x (Slow &amp; Clear)</span>
                 <span>1.0x (Normal)</span>
-                <span>1.4x (Fast Briefing)</span>
+                <span>1.4x (Fast)</span>
               </div>
             </div>
           </div>
         )}
 
-        {/* Central Visualizer & Conversation Log */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
-          {/* Animated Central Audio Status Orb */}
-          <div className="flex flex-col items-center justify-center p-5 rounded-3xl border border-slate-800 bg-slate-900/40 relative overflow-hidden">
+        {/* Main Scrollable Content */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+          {/* Central Mic Orb + Live 4-Stage Pipeline */}
+          <div className="flex flex-col items-center justify-center p-5 rounded-3xl border border-slate-800 bg-slate-900/45 relative overflow-hidden">
             <div
-              className={`absolute h-52 w-52 rounded-full blur-3xl transition-all duration-700 pointer-events-none ${
-                voiceState.isPlaying ? 'bg-amber-500/25 scale-125' : 'bg-slate-800/20 scale-100'
+              className={`absolute h-52 w-52 rounded-full blur-3xl transition-all duration-500 pointer-events-none ${
+                activeStage === 'mic'
+                  ? 'bg-red-500/25 scale-125'
+                  : activeStage === 'stt' || activeStage === 'llm'
+                  ? 'bg-amber-500/25 scale-125'
+                  : activeStage === 'tts'
+                  ? 'bg-emerald-500/25 scale-125'
+                  : 'bg-slate-800/20 scale-100'
               }`}
             />
 
-            <div className="relative mb-3 flex items-center justify-center">
+            <button
+              type="button"
+              onClick={handleMicToggle}
+              disabled={voiceState.isTranscribing || isProcessing}
+              className="relative mb-4 flex items-center justify-center cursor-pointer group focus:outline-none disabled:cursor-wait"
+              title={voiceState.isListening ? 'Stop recording and send' : 'Tap to speak in বাংলা, हिन्दी, or English'}
+            >
               <div
                 className={`flex h-20 w-20 items-center justify-center rounded-full transition-all duration-300 shadow-2xl ${
-                  voiceState.isPlaying
-                    ? 'bg-gradient-to-tr from-amber-500 via-orange-500 to-amber-600 shadow-amber-500/50 ring-4 ring-amber-500/40'
-                    : 'bg-slate-800 border-2 border-slate-700'
+                  voiceState.isListening
+                    ? 'bg-gradient-to-tr from-red-600 to-orange-500 shadow-red-600/50 ring-4 ring-red-500/40 scale-105'
+                    : voiceState.isTranscribing || isProcessing || voiceState.isLoading
+                    ? 'bg-amber-500/20 border-2 border-amber-400'
+                    : voiceState.isPlaying
+                    ? 'bg-gradient-to-tr from-emerald-500 to-teal-500 shadow-emerald-500/50 ring-4 ring-emerald-500/35'
+                    : voiceState.responseMode === 'text-only'
+                    ? 'bg-slate-800 border-2 border-slate-700 group-hover:border-amber-400'
+                    : 'bg-gradient-to-tr from-amber-500 via-orange-500 to-amber-600 shadow-amber-500/35 group-hover:scale-105'
                 }`}
               >
-                {voiceState.isLoading ? (
+                {voiceState.isTranscribing || isProcessing || voiceState.isLoading ? (
                   <Loader2 className="h-9 w-9 text-amber-400 animate-spin" />
+                ) : voiceState.isListening ? (
+                  <MicOff className="h-9 w-9 text-white animate-pulse" />
                 ) : voiceState.isPlaying ? (
-                  outputMode === 'headphone' ? (
-                    <Headphones className="h-9 w-9 text-slate-950 animate-pulse" />
-                  ) : (
-                    <Volume2 className="h-9 w-9 text-slate-950 animate-pulse" />
-                  )
+                  <Volume2 className="h-9 w-9 text-slate-950 animate-pulse" />
                 ) : voiceState.responseMode === 'text-only' ? (
-                  <VolumeX className="h-9 w-9 text-slate-400" />
+                  <VolumeX className="h-9 w-9 text-slate-300" />
                 ) : (
-                  <Radio className="h-9 w-9 text-slate-400" />
+                  <Mic className="h-9 w-9 text-slate-950 stroke-[2.5]" />
                 )}
               </div>
 
-              {voiceState.isPlaying && (
+              {(voiceState.isListening || voiceState.isPlaying) && (
                 <div className="absolute flex space-x-1.5 items-center justify-center -bottom-3">
-                  {[4, 10, 16, 22, 16, 10, 4].map((h, i) => (
-                    <span
-                      key={i}
-                      style={{ height: `${h * 1.4}px` }}
-                      className="w-1.5 rounded-full animate-bounce bg-amber-400"
-                    />
-                  ))}
+                  {[0.35, 0.65, 0.9, 1.0, 0.9, 0.65, 0.35].map((mult, i) => {
+                    const barHeight = voiceState.isPlaying
+                      ? Math.round(22 * mult)
+                      : Math.max(6, Math.round(6 + (voiceState.micLevel / 100) * 28 * mult));
+                    return (
+                      <span
+                        key={i}
+                        style={{ height: `${barHeight}px` }}
+                        className={`w-1.5 rounded-full transition-all duration-100 ${
+                          voiceState.isListening ? 'bg-red-400' : 'bg-emerald-400 animate-bounce'
+                        }`}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </button>
+
+            <div className="text-center z-10">
+              <h3 className="text-sm font-black text-white tracking-wide">
+                {voiceState.isListening
+                  ? 'শুনছি... কথা বলুন (Listening — Tap to stop & send)'
+                  : voiceState.isTranscribing
+                  ? 'কথা থেকে টেক্সট তৈরি হচ্ছে... (Converting Voice → Text)'
+                  : isProcessing
+                  ? 'Gemini উত্তর তৈরি করছে... (Thinking)'
+                  : voiceState.isLoading
+                  ? 'ভয়েস তৈরি হচ্ছে... (Preparing Speech Audio)'
+                  : voiceState.isPlaying
+                  ? `উত্তর বলছে — ${selectedVoice} (${outputMode === 'speaker' ? 'Normal Speaker' : 'Headphone'})`
+                  : 'মাইক্রোফোনে ট্যাপ করে কথা বলুন • Tap Mic to Speak'}
+              </h3>
+
+              <p className="text-xs text-slate-400 mt-1 max-w-2xl mx-auto">
+                {liveTranscript
+                  ? `“${liveTranscript}”`
+                  : `Active Machine: ${currentEquipment.equipmentId} – ${currentEquipment.make} ${currentEquipment.model} (${currentEquipment.capacity})`}
+              </p>
+
+              {(voiceState.micError || voiceState.audioError) && (
+                <div className="mt-2.5 inline-flex items-center space-x-2 rounded-xl border border-red-500/40 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
+                  <AlertCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />
+                  <span>{voiceState.micError || voiceState.audioError}</span>
                 </div>
               )}
             </div>
 
-            <div className="text-center z-10 mt-2">
-              <div className="inline-flex items-center space-x-1.5 rounded-full bg-slate-950/80 px-3 py-1 text-xs font-bold border border-slate-800 mb-2">
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    voiceState.responseMode === 'text-only' ? 'bg-slate-400' : 'bg-emerald-400 animate-ping'
-                  }`}
-                />
-                <span className="text-amber-400">
-                  {voiceState.responseMode === 'text-only'
-                    ? 'Text Only Mode Active (Silent Reading)'
-                    : outputMode === 'speaker'
-                    ? '🔊 Audio + Text Reply Active (Normal Speaker - No Headphone Required)'
-                    : '🎧 Audio + Text Reply Active (Headphone Crisp Mode)'}
-                </span>
-              </div>
-
-              <h3 className="text-sm font-black text-white uppercase tracking-wider">
-                {isProcessing
-                  ? 'Formulating Indian infrastructure engineering diagnosis...'
-                  : voiceState.isLoading
-                  ? 'Generating spoken audio response...'
-                  : voiceState.isPlaying
-                  ? `Speaking answer in ${selectedVoice} Gents Voice...`
-                  : voiceState.isPaused
-                  ? 'Audio playback paused'
-                  : 'Ready • Type Your Question Below or Select Infrastructure Diagnostic'}
-              </h3>
-              <p className="text-xs text-slate-400 mt-1 max-w-xl mx-auto">
-                Active Machinery Context: {currentEquipment.equipmentId} – {currentEquipment.make}{' '}
-                {currentEquipment.model} ({currentEquipment.capacity})
-              </p>
-            </div>
-
+            {/* Playback Quick Controls */}
             {voiceState.isPlaying && (
               <div className="mt-3 flex items-center space-x-2 z-10">
                 <button
@@ -520,7 +697,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                   className="rounded-xl bg-slate-800 border border-slate-700 px-3.5 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 flex items-center space-x-1.5 cursor-pointer"
                 >
                   <Pause className="h-3.5 w-3.5" />
-                  <span>Pause Audio</span>
+                  <span>Pause</span>
                 </button>
                 <button
                   type="button"
@@ -541,10 +718,10 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                     voiceAgent.unlockAudio();
                     voiceAgent.resume();
                   }}
-                  className="rounded-xl bg-amber-500 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 flex items-center space-x-1.5 cursor-pointer shadow-md shadow-amber-500/20"
+                  className="rounded-xl bg-amber-500 px-4 py-1.5 text-xs font-bold text-slate-950 hover:bg-amber-400 flex items-center space-x-1.5 cursor-pointer"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
-                  <span>Resume Audio</span>
+                  <span>Resume</span>
                 </button>
                 <button
                   type="button"
@@ -555,69 +732,45 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 </button>
               </div>
             )}
-          </div>
 
-          {/* PROJECT VERTICALS TAB SELECTOR */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-              <div className="flex items-center space-x-2 text-xs font-bold uppercase text-slate-300">
-                <Compass className="h-4 w-4 text-amber-400" />
-                <span>Deep Indian Infrastructure Diagnostic Prompts (Click to Ask):</span>
-              </div>
-              <span className="text-[11px] text-slate-500 font-mono">IRC / MORTH / RDSO Standards</span>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {(
-                [
-                  { id: 'nhai-road', label: '🛣️ NHAI Roads & Expressways' },
-                  { id: 'metro-tunnel', label: '🚇 Metro Viaduct & TBM Tunnels' },
-                  { id: 'bridge-making', label: '🌉 River Bridge & Piling' },
-                  { id: 'pipeline', label: '🛢️ Cross-Country Pipelines' },
-                ] as const
-              ).map((cat) => (
-                <button
-                  key={cat.id}
-                  type="button"
-                  onClick={() => setSelectedProjectCategory(cat.id)}
-                  className={`rounded-xl px-3 py-2 text-xs font-bold text-left transition-all cursor-pointer ${
-                    selectedProjectCategory === cat.id
-                      ? 'bg-amber-500/20 border border-amber-500 text-amber-300 shadow-md shadow-amber-500/10'
-                      : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
-                  }`}
-                >
-                  {cat.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {projectPrompts[selectedProjectCategory].prompts.map((q, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => handleUserTextQuery(q.text)}
-                  className="flex flex-col text-left p-3 rounded-2xl border border-slate-800 bg-slate-900/60 hover:bg-amber-500/10 hover:border-amber-500/50 transition-all cursor-pointer group"
-                >
-                  <div className="flex items-start space-x-2">
-                    <Volume2 className="h-4 w-4 text-amber-400 shrink-0 mt-0.5 group-hover:scale-110 transition-transform" />
-                    <span className="text-xs font-semibold text-slate-200 group-hover:text-amber-300 leading-snug">
-                      {q.text}
-                    </span>
+            {/* Live 4-Stage Voice Pipeline Bar */}
+            <div className="mt-4 w-full grid grid-cols-2 md:grid-cols-4 gap-2 z-10">
+              {pipelineSteps.map((step, idx) => {
+                const Icon = step.icon;
+                const isActive = activeStage === step.id;
+                const activeClasses =
+                  step.id === 'mic'
+                    ? 'border-red-500/60 bg-red-500/15 text-red-200'
+                    : step.id === 'tts'
+                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
+                    : 'border-amber-500/60 bg-amber-500/15 text-amber-200';
+                return (
+                  <div
+                    key={step.id}
+                    className={`relative flex items-center space-x-2.5 rounded-xl border px-3 py-2 transition-all ${
+                      isActive
+                        ? activeClasses
+                        : 'border-slate-800/90 bg-slate-950/60 text-slate-400'
+                    }`}
+                  >
+                    <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'animate-pulse' : 'text-slate-500'}`} />
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-bold truncate">{step.label}</div>
+                      <div className="text-[10px] opacity-75 truncate">{step.sub}</div>
+                    </div>
+                    {idx < pipelineSteps.length - 1 && (
+                      <ArrowRight className="hidden md:block absolute -right-2.5 h-3.5 w-3.5 text-slate-600 bg-slate-950 rounded-full z-10" />
+                    )}
                   </div>
-                  <span className="text-[10px] text-slate-400 pl-6 mt-1 font-mono">{q.sub}</span>
-                </button>
-              ))}
+                );
+              })}
             </div>
           </div>
 
-          {/* Conversation Log */}
-          <div className="space-y-3 pt-2">
-            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800 pb-1.5 flex items-center justify-between">
-              <span>Dialogue Transcript</span>
-              <span className="text-[10px] text-slate-500 font-normal">
-                Audio Engine: {voiceState.source === 'gemini-tts' ? 'Gemini 3.8 Flash Lite TTS' : 'Web Speech Synthesis'}
-              </span>
+          {/* Conversation Transcript */}
+          <div className="space-y-3">
+            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800 pb-1.5">
+              Conversation
             </h4>
 
             {conversation.map((turn) => {
@@ -626,21 +779,35 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
               const isTurnPlaying = isCurrent && voiceState.isPlaying;
               const isTurnPaused = isCurrent && voiceState.isPaused;
 
+              const triggerTurnPlayback = () => {
+                voiceAgent.unlockAudio();
+                voiceAgent.speak(turn.text, {
+                  messageId: turn.id,
+                  voiceName: selectedVoice,
+                  outputMode,
+                  language: turn.language || language,
+                });
+              };
+
               return (
                 <div
                   key={turn.id}
                   className={`p-4 rounded-2xl text-xs space-y-2 ${
                     turn.sender === 'user'
-                      ? 'ml-auto max-w-[85%] bg-amber-500/15 border border-amber-500/40 text-amber-100 shadow-md'
-                      : 'mr-auto max-w-[95%] bg-slate-900 border border-slate-800 text-slate-200 shadow-md'
+                      ? 'ml-auto max-w-[85%] bg-amber-500/15 border border-amber-500/40 text-amber-50'
+                      : 'mr-auto max-w-[94%] bg-slate-900 border border-slate-800 text-slate-200'
                   }`}
                 >
                   <div className="flex items-center justify-between text-[10px] text-slate-400">
                     <span className="font-bold uppercase tracking-wider flex items-center space-x-1.5">
                       {turn.sender === 'user' ? (
                         <>
-                          <User className="h-3 w-3 text-amber-400" />
-                          <span>You (Typed Question)</span>
+                          {turn.viaVoice ? (
+                            <Mic className="h-3 w-3 text-amber-400" />
+                          ) : (
+                            <User className="h-3 w-3 text-amber-400" />
+                          )}
+                          <span>You {turn.viaVoice ? '(Voice)' : ''}</span>
                         </>
                       ) : (
                         <>
@@ -649,14 +816,14 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                           ) : (
                             <Speaker className="h-3 w-3 text-amber-400" />
                           )}
-                          <span>P&M Chief Engineer ({selectedVoice} Gents Voice)</span>
+                          <span>PlantMitra ({selectedVoice})</span>
                         </>
                       )}
                     </span>
                     <span>{turn.timestamp}</span>
                   </div>
 
-                  <div className="text-xs leading-relaxed whitespace-pre-wrap font-sans">{turn.text}</div>
+                  <div className="text-[13px] leading-relaxed whitespace-pre-wrap font-sans">{turn.text}</div>
 
                   {turn.sender === 'assistant' && (
                     <div className="pt-2 flex flex-wrap items-center gap-2 border-t border-slate-800/80">
@@ -664,7 +831,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                         <>
                           <span className="inline-flex items-center space-x-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 text-[11px] font-bold text-amber-300">
                             <Loader2 className="h-3 w-3 animate-spin" />
-                            <span>Generating Audio...</span>
+                            <span>Preparing Voice...</span>
                           </span>
                           <button
                             type="button"
@@ -705,7 +872,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                             className="flex items-center space-x-1 rounded-lg bg-amber-500 px-3 py-1 text-[11px] font-bold text-slate-950 hover:bg-amber-400 cursor-pointer"
                           >
                             <Play className="h-3 w-3 fill-current" />
-                            <span>Play</span>
+                            <span>Resume</span>
                           </button>
                           <button
                             type="button"
@@ -719,14 +886,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                       ) : (
                         <button
                           type="button"
-                          onClick={() => {
-                            voiceAgent.unlockAudio();
-                            voiceAgent.speak(turn.text, {
-                              messageId: turn.id,
-                              voiceName: selectedVoice,
-                              outputMode,
-                            });
-                          }}
+                          onClick={triggerTurnPlayback}
                           className="flex items-center space-x-1.5 rounded-lg bg-amber-500/20 border border-amber-500/40 px-3 py-1 text-[11px] font-bold text-amber-400 hover:bg-amber-500 hover:text-slate-950 transition-colors cursor-pointer"
                         >
                           <Play className="h-3 w-3 fill-current" />
@@ -736,19 +896,11 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => {
-                          voiceAgent.unlockAudio();
-                          voiceAgent.speak(turn.text, {
-                            messageId: turn.id,
-                            voiceName: selectedVoice,
-                            outputMode,
-                          });
-                        }}
+                        onClick={triggerTurnPlayback}
                         className="flex items-center space-x-1.5 rounded-lg bg-slate-800 border border-slate-700 px-3 py-1 text-[11px] font-semibold text-slate-300 hover:border-amber-500/60 hover:text-amber-300 transition-colors cursor-pointer"
-                        title="Replay this answer aloud"
                       >
                         <RotateCcw className="h-3 w-3" />
-                        <span>Replay Audio</span>
+                        <span>Replay</span>
                       </button>
                     </div>
                   )}
@@ -757,54 +909,120 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
             })}
             <div ref={messagesEndRef} />
           </div>
+
+          {/* Quick Infrastructure Prompts (Bengali / Hindi / English) */}
+          <div className="space-y-2.5 pt-1">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
+              <div className="flex items-center space-x-2 text-xs font-bold uppercase text-slate-300">
+                <Compass className="h-4 w-4 text-amber-400" />
+                <span>Quick Field Questions (Tap to Ask &amp; Hear)</span>
+              </div>
+              <span className="text-[10px] text-slate-500 font-mono">IRC / MORTH / RDSO</span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {(
+                [
+                  { id: 'nhai-road', label: 'NHAI Roads' },
+                  { id: 'metro-tunnel', label: 'Metro & TBM' },
+                  { id: 'bridge-making', label: 'Bridges & Piling' },
+                  { id: 'pipeline', label: 'Pipelines' },
+                ] as const
+              ).map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setSelectedProjectCategory(cat.id)}
+                  className={`rounded-xl px-3 py-1.5 text-xs font-bold text-left transition-all cursor-pointer ${
+                    selectedProjectCategory === cat.id
+                      ? 'bg-amber-500/20 border border-amber-500 text-amber-300'
+                      : 'bg-slate-900 border border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                  }`}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {projectPrompts[selectedProjectCategory].prompts.map((q, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => handleUserQuery(q.text, false)}
+                  className="flex flex-col text-left p-3 rounded-xl border border-slate-800 bg-slate-900/60 hover:bg-amber-500/10 hover:border-amber-500/50 transition-all cursor-pointer group"
+                >
+                  <div className="flex items-start space-x-2">
+                    <Volume2 className="h-3.5 w-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span className="text-xs font-semibold text-slate-200 group-hover:text-amber-300 leading-snug">
+                      {q.text}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-slate-400 pl-5 mt-1">{q.sub}</span>
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
-        {/* Bottom Text Chat Input & Send Control Bar */}
-        <div className="border-t border-slate-800 bg-slate-900/95 p-4 space-y-2.5">
+        {/* Bottom Voice + Text Input Bar */}
+        <div className="border-t border-slate-800 bg-slate-900/95 p-4">
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleUserTextQuery();
+              handleUserQuery(undefined, false);
             }}
-            className="flex items-center space-x-2"
+            className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
           >
+            <button
+              type="button"
+              onClick={handleMicToggle}
+              disabled={voiceState.isTranscribing || isProcessing}
+              className={`flex items-center justify-center space-x-2 rounded-xl px-4 py-3 text-xs font-black tracking-wide shadow-lg transition-all cursor-pointer shrink-0 disabled:opacity-50 ${
+                voiceState.isListening
+                  ? 'bg-red-600 text-white shadow-red-600/30 hover:bg-red-500 animate-pulse'
+                  : 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400'
+              }`}
+            >
+              {voiceState.isTranscribing ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>Voice → Text...</span>
+                </>
+              ) : voiceState.isListening ? (
+                <>
+                  <MicOff className="h-4 w-4" />
+                  <span>Stop &amp; Send</span>
+                </>
+              ) : (
+                <>
+                  <Mic className="h-4 w-4 stroke-[2.5]" />
+                  <span>কথা বলুন / Speak</span>
+                </>
+              )}
+            </button>
+
             <input
               type="text"
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
-              placeholder="Type your construction equipment question or fault description here..."
-              className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-xs text-white placeholder-slate-500 focus:border-amber-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
+              placeholder={
+                voiceState.isListening
+                  ? 'Listening... speak in বাংলা, हिन्दी, or English...'
+                  : 'Type your question in বাংলা, हिन्दी, or English...'
+              }
+              className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
             />
+
             <button
               type="submit"
               disabled={!inputText.trim() || isProcessing}
-              className="flex items-center justify-center space-x-2 rounded-xl bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 px-5 py-3 text-xs font-black uppercase tracking-wider text-slate-950 shadow-lg shadow-amber-500/20 hover:from-amber-400 hover:to-amber-500 disabled:opacity-40 transition-all cursor-pointer shrink-0"
+              className="flex items-center justify-center space-x-1.5 rounded-xl bg-slate-100 px-4 py-3 text-xs font-bold text-slate-950 hover:bg-white disabled:opacity-40 transition-colors cursor-pointer shrink-0"
             >
               <Send className="h-4 w-4 stroke-[2.5]" />
               <span>Send</span>
             </button>
           </form>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
-            <div className="flex items-center space-x-3">
-              <span className="flex items-center space-x-1.5">
-                <span className="h-2 w-2 rounded-full bg-emerald-400" />
-                <span>
-                  Voice: <strong className="text-white">{selectedVoice} (Gents)</strong>
-                </span>
-              </span>
-              <span className="text-slate-600">•</span>
-              <span>
-                Reply Mode:{' '}
-                <strong className="text-amber-400">
-                  {voiceState.responseMode === 'audio-text' ? 'Audio + Text Reply' : 'Text Only'}
-                </strong>
-              </span>
-            </div>
-            <span>
-              Output: <strong className="text-slate-200">{outputMode === 'speaker' ? 'Normal Speaker' : 'Headphone'}</strong>
-            </span>
-          </div>
         </div>
       </div>
     </div>

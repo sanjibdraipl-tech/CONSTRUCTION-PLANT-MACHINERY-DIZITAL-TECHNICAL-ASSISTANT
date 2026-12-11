@@ -26,7 +26,7 @@ import {
   Settings,
   ChevronLeft,
   ChevronRight,
-  Headphones,
+  Mic,
   Compass,
 } from 'lucide-react';
 
@@ -75,7 +75,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       items: [
         { id: 'diagnostic', label: 'Technical Diagnostic', icon: Wrench, highlight: true },
         { id: 'ai-assistant', label: 'Plant & Machinery AI Chat', icon: Bot, highlight: true },
-        { id: 'ai-voice', label: 'AI Audio + Text Desk', icon: Headphones, highlight: true },
+        { id: 'ai-voice', label: 'AI Voice Agent (BN/HI/EN)', icon: Mic, highlight: true },
       ],
     },
     {
@@ -101,6 +101,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       title: 'METRICS & PERFORMANCE',
       items: [
         { id: 'bridge-pm-control', label: 'Bridge P&M Control & Economics', icon: Compass, highlight: true },
+        { id: 'pm-automation-rev5', label: 'P&M Automation (Rev 5)', icon: FileSpreadsheet, highlight: true },
         { id: 'kpi', label: 'KPI Engine & Formulas', icon: BarChart3 },
         { id: 'productivity', label: 'Plant Productivity', icon: TrendingUp },
         { id: 'costing', label: 'Costing & Owned vs Hired', icon: DollarSign },

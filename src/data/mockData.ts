@@ -2942,6 +2942,21 @@ export const INITIAL_DOCUMENTS: DocumentItem[] = [
     tags: ['Burner', 'Asphalt', 'Flame Sensor'],
     isKnowledgeBaseSource: true,
   },
+  {
+    id: 'DOC-REV5',
+    folderNumber: '18_Management_Reports',
+    folderName: 'Capex, Fleet Depreciation & Executive MIS',
+    title: 'P&M Automation System – Revision 5 Master Workbook (NHAI, Metro Viaduct & Bridge)',
+    fileName: 'PM_Automation_System_Rev5.pdf',
+    fileSize: '230 Pages (PDF)',
+    fileType: 'PDF',
+    uploadDate: '2026-11-28',
+    uploadedBy: 'Head P&M',
+    project: 'NHAI-Road / Metro-Viaduct / Bridge-Project',
+    tags: ['Rev 5', 'LCC', 'Master Fleet 90', 'Plant Catalog 120', 'SAP S/4HANA', 'Power BI DAX', 'High-Rise'],
+    isKnowledgeBaseSource: true,
+    fileUrl: '/assets/aistudio/PM_Automation_System_Rev5__1___1__eda4a7d2.pdf',
+  },
 ];
 
 export const INITIAL_KPIS: KpiMetric[] = [
