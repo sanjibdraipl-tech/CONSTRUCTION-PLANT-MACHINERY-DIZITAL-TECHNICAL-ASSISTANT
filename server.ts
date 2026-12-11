@@ -28,10 +28,19 @@ const PORT = (cliPort && !Number.isNaN(cliPort) ? cliPort : undefined) || envPor
 
 app.use(express.json({ limit: '15mb' }));
 
+// Verified model assignments:
+// - TEXT_REASONING_MODEL: generateContent only (never called via Live API)
+// - LIVE_VOICE_MODEL: bidiGenerateContent on v1beta
+// - TTS_MODEL: unary WAV text-to-speech on v1beta
+const TEXT_REASONING_MODEL = 'gemini-4-hydrogen';
+const LIVE_VOICE_MODEL = 'gemini-3.8-live';
+const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+
 // Initialize Gemini Clients if API key is present
 const apiKey = process.env.GEMINI_API_KEY;
 let ai: GoogleGenAI | null = null;
 let ttsAi: GoogleGenAI | null = null;
+let liveAi: GoogleGenAI | null = null;
 if (apiKey) {
   try {
     ai = new GoogleGenAI({
@@ -42,8 +51,18 @@ if (apiKey) {
         },
       },
     });
-    // speechMetadata, speechConfig, and Live sessions require apiVersion: 'v1beta'
+    // speechMetadata and speechConfig require apiVersion: 'v1beta'
     ttsAi = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    // Live API (BidiGenerateContent) requires a dedicated module-scope v1beta client
+    liveAi = new GoogleGenAI({
       apiKey,
       apiVersion: 'v1beta',
       httpOptions: {
@@ -124,18 +143,22 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    service: 'PlantMitra P&M Engineering + Multilingual Voice Agent',
-    geminiConfigured: Boolean(ai && ttsAi),
-    chatModel: 'gemini-4-hydrogen',
-    transcribeModel: 'gemini-3.5-transcribe',
-    ttsModel: 'gemini-3.8-flash-lite-tts',
-    liveModel: 'gemini-4-live',
+    service: 'PlantMitra P&M Engineering + Gemini Live Voice Engine',
+    geminiConfigured: Boolean(ai && liveAi && ttsAi),
+    textModel: TEXT_REASONING_MODEL,
+    liveModel: LIVE_VOICE_MODEL,
+    ttsModel: TTS_MODEL,
+    liveApiVersion: 'v1beta',
     supportedLanguages: ['auto', 'bn-IN', 'hi-IN', 'en-IN'],
     timestamp: new Date().toISOString(),
   });
 });
 
-function buildPlantMitraLiveInstruction(equipmentContext?: any, audioOutputMode: string = 'speaker'): string {
+function buildPlantMitraLiveInstruction(
+  equipmentContext?: any,
+  audioOutputMode: string = 'speaker',
+  language: string = 'auto'
+): string {
   const eqSummary = equipmentContext
     ? `ACTIVE MACHINERY FOCUS: ${equipmentContext.equipmentId || ''} - ${equipmentContext.make || ''} ${equipmentContext.model || ''} (${equipmentContext.type || ''}, Capacity: ${equipmentContext.capacity || 'N/A'}, HMR: ${equipmentContext.hmr || 'N/A'}, Site: ${equipmentContext.site || 'N/A'}, Status: ${equipmentContext.currentStatus || 'Active'}).`
     : 'ACTIVE MACHINERY FOCUS: General Indian Infrastructure Construction Fleet.';
@@ -144,6 +167,15 @@ function buildPlantMitraLiveInstruction(equipmentContext?: any, audioOutputMode:
     audioOutputMode === 'headphone'
       ? 'Deliver crisp, analytical, close-mic engineering guidance with exact metric values.'
       : 'Deliver clear, authoritative, well-paced guidance suited for a site loudspeaker in an active Indian construction yard. Keep answers focused, practical, and structured in short spoken points unless the user asks for a deep dive.';
+
+  const languageRule =
+    language === 'bn-IN'
+      ? 'Reply naturally in Bengali (বাংলা), keeping standard English engineering terms (hydraulic pressure, relief valve, RPM, bar, LOTO, HMR, piling rig, TBM, excavator) clear as spoken by Indian site engineers.'
+      : language === 'hi-IN'
+      ? 'Reply naturally in Hindi (हिन्दी), keeping standard English engineering terms clear as spoken by Indian site engineers.'
+      : language === 'en-IN'
+      ? 'Reply clearly in Indian English.'
+      : 'Automatically match the language the user speaks: reply in Bengali (বাংলা) for Bengali, Hindi (हिन्दी) for Hindi, or Indian English for English.';
 
   return `You are PLANTMITRA, the Senior Chief Plant & Machinery (P&M) Engineering AI Brain for Indian Infrastructure Construction Projects.
 
@@ -164,7 +196,7 @@ DOMAIN EXPERTISE (INDIA-SPECIFIC IRC / MORTH / RDSO / ASME / OISD STANDARDS):
      * SAP S/4HANA (IE01, IK11, IW21, MIGO 261, ML81N, CN25), Nway ERP, and 11 Power BI DAX measures on Fact_DailyLog Star Schema.
 
 REAL-TIME CONVERSATION RULES:
-- Respond naturally in English (and smoothly understand Hindi/Bengali technical questions if spoken, replying clearly in English or matching the user's preferred language).
+- ${languageRule}
 - Always give concrete test-port checks, OEM pressure/RPM/temp benchmarks, and Lockout/Tagout (LOTO) safety precautions. Never advise bypassing safety interlocks.
 - ${deliveryGuidance}`;
 }
@@ -586,67 +618,13 @@ app.post('/api/voice/speak', async (req: Request, res: Response) => {
   }
 });
 
-// AI Voice Transcription (Stage 2: Speech Recognition Voice -> Text via Gemini 3.5 Transcribe)
-app.post('/api/voice/transcribe', async (req: Request, res: Response) => {
-  try {
-    const { audioData, mimeType = 'audio/webm', language = 'auto' } = req.body;
-    if (!audioData || typeof audioData !== 'string') {
-      return res.status(400).json({ error: 'Audio data is required' });
-    }
-
-    // Strip codec params (e.g. "audio/webm;codecs=opus" -> "audio/webm") for Gemini inlineData compatibility
-    const cleanMimeType = String(mimeType).split(';')[0].trim() || 'audio/webm';
-
-    const transcribePrompt =
-      language === 'bn-IN'
-        ? 'Transcribe this spoken Bengali (বাংলা) audio accurately into Bengali script (বাংলা). Keep English construction machinery names and technical terms (like Excavator, Piling Rig, Hydraulic, RPM, bar, DG, TBM, NHAI) clear. Do not translate. Output ONLY the exact spoken words.'
-        : language === 'hi-IN'
-        ? 'Transcribe this spoken Hindi (हिन्दी) audio accurately into Devanagari script (हिन्दी). Keep English construction machinery names and technical terms clear. Do not translate. Output ONLY the exact spoken words.'
-        : language === 'en-IN'
-        ? 'Transcribe this spoken Indian English construction Plant & Machinery audio accurately. Output ONLY the exact spoken words without extra commentary.'
-        : 'Transcribe this spoken audio accurately in the exact language spoken: Bengali (বাংলা script), Hindi (देवनागरी script), or English. Preserve construction machinery names and technical terms. Do not translate. Output ONLY the exact spoken words without extra commentary.';
-
-    if (ai) {
-      try {
-        const audioPart = {
-          inlineData: {
-            mimeType: cleanMimeType,
-            data: audioData,
-          },
-        };
-
-        const transcribeResponse = await withTimeout(
-          ai.models.generateContent({
-            model: 'gemini-3.5-transcribe',
-            contents: {
-              parts: [audioPart, { text: transcribePrompt }],
-            },
-          }),
-          15000
-        );
-
-        const text = transcribeResponse.text?.trim();
-        if (text) {
-          return res.json({
-            success: true,
-            text,
-            language: resolveLanguage(language, text),
-            source: 'gemini-3.5-transcribe',
-          });
-        }
-      } catch (tErr: any) {
-        console.warn('[PlantMitra Server] Audio transcription call failed:', tErr?.message);
-      }
-    }
-
-    return res.status(503).json({
-      success: false,
-      error: 'Server transcription unavailable; falling back to browser speech recognition.',
-    });
-  } catch (err: any) {
-    console.error('Transcription error:', err);
-    res.status(500).json({ error: 'Audio transcription failed', details: err?.message });
-  }
+// Real-time voice input is handled via WebSocket /api/live (gemini-3.8-live) with inputAudioTranscription,
+// rather than calling generateContent on a transcription model.
+app.post('/api/voice/transcribe', (_req: Request, res: Response) => {
+  return res.status(410).json({
+    success: false,
+    error: 'Real-time voice transcription is served over the /api/live WebSocket using gemini-3.8-live.',
+  });
 });
 
 // Domain-expert fallback generator
@@ -1084,10 +1062,14 @@ async function startServer() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[PlantMitra Server] Control Desk running on http://0.0.0.0:${PORT}`);
     console.log(`[PlantMitra Server] Mode: ${isProd ? 'Production' : 'Development'}`);
-    console.log(`[PlantMitra Server] Gemini AI: ${ai && ttsAi ? 'ENABLED (gemini-4-hydrogen + gemini-3.5-transcribe + gemini-3.8-flash-lite-tts)' : 'NO API KEY SET'}`);
+    console.log(
+      `[PlantMitra Server] Gemini AI: ${
+        ai && liveAi ? `ENABLED (text: ${TEXT_REASONING_MODEL}, live: ${LIVE_VOICE_MODEL} v1beta, tts: ${TTS_MODEL})` : 'NO API KEY SET'
+      }`
+    );
   });
 
-  // WebSocket Bridge for Low-Latency Gemini Live Audio-to-Audio Interface (/api/live)
+  // WebSocket Bridge for Real-Time Two-Way Gemini Live Audio (/api/live -> gemini-3.8-live on v1beta)
   const liveWss = new WebSocketServer({ noServer: true });
 
   server.on('upgrade', (request, socket, head) => {
@@ -1106,35 +1088,109 @@ async function startServer() {
   });
 
   liveWss.on('connection', (clientWs: WebSocket, request) => {
-    if (!ai) {
-      clientWs.send(
-        JSON.stringify({
-          type: 'error',
-          message: 'Gemini Live API key is not configured on the server. Check Settings > Secrets.',
-        })
-      );
-      clientWs.close();
+    const sendJson = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        try {
+          clientWs.send(JSON.stringify(payload));
+        } catch (_) {}
+      }
+    };
+
+    if (!liveAi) {
+      sendJson({
+        type: 'error',
+        fatal: true,
+        message: 'Gemini Live API key is not configured on the server.',
+      });
+      clientWs.close(1008, 'API key missing');
       return;
     }
 
     const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
     const initialVoice = reqUrl.searchParams.get('voice') || 'Fenrir';
     const initialOutputMode = reqUrl.searchParams.get('outputMode') || 'speaker';
+    const initialLanguage = reqUrl.searchParams.get('language') || 'auto';
 
-    let session: Awaited<ReturnType<typeof ai.live.connect>> | null = null;
-    let sessionPromise: Promise<Awaited<ReturnType<typeof ai.live.connect>>> | null = null;
+    type LiveSession = Awaited<ReturnType<typeof liveAi.live.connect>>;
+    let session: LiveSession | null = null;
+    let sessionPromise: Promise<LiveSession> | null = null;
+    let setupComplete = false;
     let isClosed = false;
-    const pendingInputs: Array<{ kind: 'audio'; data: string } | { kind: 'text'; text: string }> = [];
+    let isAlive = true;
 
-    const connectLiveSession = (voiceName: string, audioOutputMode: string, equipmentContext?: any) => {
-      if (sessionPromise || isClosed || !ttsAi) return;
+    const pendingInputs: Array<
+      { kind: 'audio'; data: string } | { kind: 'audioStreamEnd' } | { kind: 'text'; text: string }
+    > = [];
+
+    const flushPendingInputs = () => {
+      if (!session || !setupComplete || isClosed) return;
+      while (pendingInputs.length > 0) {
+        const item = pendingInputs.shift()!;
+        try {
+          if (item.kind === 'audio') {
+            session.sendRealtimeInput({
+              audio: { data: item.data, mimeType: 'audio/pcm;rate=16000' },
+            });
+          } else if (item.kind === 'audioStreamEnd') {
+            session.sendRealtimeInput({ audioStreamEnd: true });
+          } else {
+            session.sendRealtimeInput({ text: item.text });
+          }
+        } catch (err: any) {
+          console.warn('[PlantMitra Live] Failed to flush queued input:', err?.message || err);
+          break;
+        }
+      }
+    };
+
+    // Keep WebSocket alive through reverse proxies (Cloud Run idle timeout protection)
+    clientWs.on('pong', () => {
+      isAlive = true;
+    });
+    const heartbeatInterval = setInterval(() => {
+      if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
+      if (!isAlive) {
+        clientWs.terminate();
+        return;
+      }
+      isAlive = false;
+      try {
+        clientWs.ping();
+      } catch (_) {}
+    }, 25000);
+
+    const connectLiveSession = (
+      voiceName: string,
+      audioOutputMode: string,
+      equipmentContext?: any,
+      language: string = initialLanguage
+    ) => {
+      if (sessionPromise || isClosed || !liveAi) return;
 
       const allowedVoices = ['Fenrir', 'Puck', 'Charon', 'Kore', 'Zephyr'];
       const safeVoice = allowedVoices.includes(voiceName) ? voiceName : 'Fenrir';
+      const safeLang =
+        language === 'bn-IN' || language === 'hi-IN' || language === 'en-IN' ? language : 'auto';
 
-      sessionPromise = ttsAi.live
+      let readySent = false;
+      const emitReady = () => {
+        if (readySent || isClosed) return;
+        readySent = true;
+        setupComplete = true;
+        sendJson({
+          type: 'ready',
+          model: LIVE_VOICE_MODEL,
+          apiVersion: 'v1beta',
+          voiceName: safeVoice,
+          audioOutputMode,
+          language: safeLang,
+        });
+        flushPendingInputs();
+      };
+
+      sessionPromise = liveAi.live
         .connect({
-          model: 'gemini-4-live',
+          model: LIVE_VOICE_MODEL,
           config: {
             responseModalities: [Modality.AUDIO],
             speechConfig: {
@@ -1144,82 +1200,83 @@ async function startServer() {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
-            systemInstruction: buildPlantMitraLiveInstruction(equipmentContext, audioOutputMode),
+            systemInstruction: buildPlantMitraLiveInstruction(equipmentContext, audioOutputMode, safeLang),
           },
           callbacks: {
             onopen: () => {
-              if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'ready',
-                    model: 'gemini-4-live',
-                    voiceName: safeVoice,
-                    audioOutputMode,
-                  })
-                );
-              }
+              // Wait for server setupComplete before signaling 'ready' to avoid racing early frames
             },
             onmessage: (message: LiveServerMessage) => {
               if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
 
+              if (message.setupComplete) {
+                emitReady();
+                return;
+              }
+
+              if (message.goAway) {
+                sendJson({
+                  type: 'go_away',
+                  timeLeft: message.goAway.timeLeft || null,
+                });
+                return;
+              }
+
               const content = message.serverContent;
               if (content?.inputTranscription?.text) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'input_transcript',
-                    text: content.inputTranscription.text,
-                  })
-                );
+                sendJson({
+                  type: 'input_transcript',
+                  text: content.inputTranscription.text,
+                });
               }
 
               if (content?.outputTranscription?.text) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'output_transcript',
-                    text: content.outputTranscription.text,
-                  })
-                );
+                sendJson({
+                  type: 'output_transcript',
+                  text: content.outputTranscription.text,
+                });
               }
 
               for (const part of content?.modelTurn?.parts ?? []) {
                 if (part.inlineData?.data) {
-                  clientWs.send(
-                    JSON.stringify({
-                      type: 'audio',
-                      data: part.inlineData.data,
-                    })
-                  );
+                  sendJson({
+                    type: 'audio',
+                    data: part.inlineData.data,
+                  });
                 }
               }
 
               if (content?.interrupted) {
-                clientWs.send(JSON.stringify({ type: 'interrupted' }));
+                sendJson({ type: 'interrupted' });
               }
 
               if (content?.turnComplete) {
-                clientWs.send(JSON.stringify({ type: 'turn_complete' }));
+                sendJson({ type: 'turn_complete' });
               }
             },
             onerror: (err: any) => {
-              console.error('[PlantMitra Live] Upstream Gemini Live error:', err?.message || err);
-              if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'error',
-                    message: err?.message || 'Gemini Live connection error',
-                  })
-                );
-              }
+              const errMsg = err?.message || 'Gemini Live upstream error';
+              console.error('[PlantMitra Live] Upstream Gemini Live error:', errMsg);
+              const isFatal = /api key|permission|unauthenticated|not found|invalid_argument/i.test(errMsg);
+              sendJson({
+                type: 'error',
+                fatal: isFatal,
+                message: errMsg,
+              });
             },
             onclose: (ev: any) => {
-              if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'closed',
-                    reason: ev?.reason || 'Live session ended',
-                  })
-                );
-                clientWs.close();
+              const code = typeof ev?.code === 'number' ? ev.code : 1006;
+              const reason = ev?.reason || 'Live session ended';
+              if (!isClosed) {
+                sendJson({
+                  type: 'closed',
+                  code,
+                  reason,
+                  recoverable: code !== 1000 && code !== 1008 && code !== 1007,
+                });
+                if (clientWs.readyState === WebSocket.OPEN) {
+                  clientWs.close(code === 1000 ? 1000 : 1011, reason.slice(0, 120));
+                }
               }
             },
           },
@@ -1232,38 +1289,30 @@ async function startServer() {
             } catch (_) {}
             return liveSession;
           }
-          // Flush any early buffered audio/text chunks sent before handshake finished
-          while (pendingInputs.length > 0) {
-            const item = pendingInputs.shift()!;
-            if (item.kind === 'audio') {
-              liveSession.sendRealtimeInput({
-                audio: { data: item.data, mimeType: 'audio/pcm;rate=16000' },
-              });
-            } else {
-              liveSession.sendRealtimeInput({ text: item.text });
-            }
-          }
+          flushPendingInputs();
           return liveSession;
         })
         .catch((err: any) => {
-          console.error('[PlantMitra Live] Failed to open Gemini Live session:', err?.message || err);
-          if (!isClosed && clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(
-              JSON.stringify({
-                type: 'error',
-                message: err?.message || 'Failed to connect to Gemini Live',
-              })
-            );
-            clientWs.close();
+          const errMsg = err?.message || 'Failed to connect to Gemini Live';
+          console.error('[PlantMitra Live] Failed to open Gemini Live session:', errMsg);
+          if (!isClosed) {
+            sendJson({
+              type: 'error',
+              fatal: /api key|permission|unauthenticated/i.test(errMsg),
+              message: errMsg,
+            });
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.close(1011, errMsg.slice(0, 120));
+            }
           }
           throw err;
         });
     };
 
-    // Fallback auto-connect if client streams audio directly without explicit setup message
+    // Fallback auto-connect if client opens socket without an explicit setup payload
     const autoConnectTimer = setTimeout(() => {
       if (!sessionPromise && !isClosed) {
-        connectLiveSession(initialVoice, initialOutputMode);
+        connectLiveSession(initialVoice, initialOutputMode, undefined, initialLanguage);
       }
     }, 350);
 
@@ -1271,35 +1320,51 @@ async function startServer() {
       try {
         const msg = JSON.parse(raw.toString());
 
+        if (msg.type === 'ping') {
+          isAlive = true;
+          sendJson({ type: 'pong', ts: Date.now() });
+          return;
+        }
+
         if (msg.type === 'setup') {
           clearTimeout(autoConnectTimer);
           connectLiveSession(
             msg.voiceName || initialVoice,
             msg.audioOutputMode || initialOutputMode,
-            msg.equipmentContext
+            msg.equipmentContext,
+            msg.language || initialLanguage
           );
           return;
         }
 
         if (msg.type === 'audio' && typeof msg.data === 'string') {
           if (!sessionPromise) {
-            connectLiveSession(initialVoice, initialOutputMode);
+            connectLiveSession(initialVoice, initialOutputMode, undefined, initialLanguage);
           }
-          if (session) {
+          if (session && setupComplete) {
             session.sendRealtimeInput({
               audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
             });
-          } else {
+          } else if (pendingInputs.length < 40) {
             pendingInputs.push({ kind: 'audio', data: msg.data });
+          }
+          return;
+        }
+
+        if (msg.type === 'audio_stream_end') {
+          if (session && setupComplete) {
+            session.sendRealtimeInput({ audioStreamEnd: true });
+          } else {
+            pendingInputs.push({ kind: 'audioStreamEnd' });
           }
           return;
         }
 
         if (msg.type === 'text' && typeof msg.text === 'string' && msg.text.trim()) {
           if (!sessionPromise) {
-            connectLiveSession(initialVoice, initialOutputMode);
+            connectLiveSession(initialVoice, initialOutputMode, undefined, initialLanguage);
           }
-          if (session) {
+          if (session && setupComplete) {
             session.sendRealtimeInput({ text: msg.text.trim() });
           } else {
             pendingInputs.push({ kind: 'text', text: msg.text.trim() });
@@ -1309,10 +1374,15 @@ async function startServer() {
 
         if (msg.type === 'end') {
           isClosed = true;
+          clearInterval(heartbeatInterval);
+          clearTimeout(autoConnectTimer);
           try {
             session?.close();
           } catch (_) {}
-          clientWs.close();
+          session = null;
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.close(1000, 'Client ended session');
+          }
         }
       } catch (parseErr) {
         console.warn('[PlantMitra Live] Ignored malformed client message:', parseErr);
@@ -1321,6 +1391,7 @@ async function startServer() {
 
     clientWs.on('close', () => {
       isClosed = true;
+      clearInterval(heartbeatInterval);
       clearTimeout(autoConnectTimer);
       if (session) {
         try {

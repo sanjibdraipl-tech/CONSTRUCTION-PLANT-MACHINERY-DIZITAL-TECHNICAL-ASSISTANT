@@ -8,6 +8,7 @@ import {
   Pause,
   RotateCcw,
   Square,
+  Radio,
   Settings2,
   X,
   Headphones,
@@ -19,11 +20,11 @@ import {
   Loader2,
   AlertCircle,
   Globe,
-  Brain,
-  MessageSquareText,
-  ArrowRight,
+  PhoneOff,
+  RefreshCw,
 } from 'lucide-react';
 import { voiceAgent, VoiceState, AudioOutputMode, VoiceLanguage } from '../utils/voiceAgent';
+import { liveVoiceClient, LiveVoiceState, LIVE_VOICE_MODEL } from '../utils/liveVoiceClient';
 import { Equipment } from '../types';
 
 interface VoiceAgentModalProps {
@@ -40,32 +41,32 @@ interface VoiceTurn {
   text: string;
   timestamp: string;
   language?: VoiceLanguage;
-  viaVoice?: boolean;
+  wavBase64?: string;
+  viaLive?: boolean;
 }
 
 type ProjectCategory = 'nhai-road' | 'metro-tunnel' | 'bridge-making' | 'pipeline';
-type PipelineStage = 'idle' | 'mic' | 'stt' | 'llm' | 'tts';
 
 const LANGUAGE_OPTIONS: { id: VoiceLanguage; label: string; testPhrase: string }[] = [
   {
     id: 'auto',
     label: 'Auto',
-    testPhrase: 'নমস্কার! PlantMitra স্পিকার চালু আছে। আপনি বাংলা, हिन्दी বা English-এ প্রশ্ন করুন।',
+    testPhrase: 'PlantMitra speaker check successful. Tap Start Live Voice to talk in English, Hindi, or Bengali.',
   },
   {
     id: 'bn-IN',
     label: 'বাংলা',
-    testPhrase: 'নমস্কার! আমি PlantMitra। আপনার স্পিকার ঠিকমতো কাজ করছে। এখন যেকোনো মেশিন সম্পর্কে বাংলায় প্রশ্ন করুন।',
+    testPhrase: 'নমস্কার! PlantMitra স্পিকার ঠিকমতো কাজ করছে। এখন Start Live Voice চাপুন এবং বাংলায় কথা বলুন।',
   },
   {
     id: 'hi-IN',
     label: 'हिन्दी',
-    testPhrase: 'नमस्ते! मैं PlantMitra हूँ। आपका स्पीकर सही काम कर रहा है। अब किसी भी मशीन के बारे में हिन्दी में पूछें।',
+    testPhrase: 'नमस्ते! PlantMitra स्पीकर सही काम कर रहा है। अब Start Live Voice दबाकर हिन्दी में बात करें।',
   },
   {
     id: 'en-IN',
     label: 'English',
-    testPhrase: 'Hello! I am PlantMitra. Your speaker output is working clearly. Ask any construction machinery question now.',
+    testPhrase: 'Hello! PlantMitra speaker output is working clearly. Tap Start Live Voice to begin.',
   },
 ];
 
@@ -76,8 +77,8 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
   selectedEquipmentId,
 }) => {
   const [voiceState, setVoiceState] = useState<VoiceState>(voiceAgent.getState());
+  const [liveState, setLiveState] = useState<LiveVoiceState>(liveVoiceClient.getState());
   const [inputText, setInputText] = useState('');
-  const [liveTranscript, setLiveTranscript] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [selectedVoice, setSelectedVoice] = useState(voiceState.voiceName || 'Fenrir');
   const [outputMode, setOutputMode] = useState<AudioOutputMode>(voiceState.audioOutputMode || 'speaker');
@@ -92,7 +93,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
     {
       id: 'turn-welcome',
       sender: 'assistant',
-      text: 'নমস্কার / Namaste! I am PlantMitra — your AI Voice Assistant for Indian Construction Plant & Machinery.\n\nTap the microphone and speak in বাংলা, हिन्दी, or English. Your voice is converted to text, understood by Gemini AI, and answered aloud on your speaker.',
+      text: 'Namaste! I am PlantMitra — powered by Gemini Live for real-time two-way voice (English, हिन्दी, বাংলা) and Gemini 4 Hydrogen for typed text reasoning.\n\nTap the microphone or "Start Live Voice" to speak naturally with automatic speaker playback and instant interruption.',
       timestamp: 'Just now',
       language: 'auto',
     },
@@ -113,38 +114,123 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
   }, []);
 
   useEffect(() => {
-    if (!isOpen) {
-      voiceAgent.stopListening();
+    liveVoiceClient.setCallbacks({
+      onStateChange: (next) => {
+        setLiveState(next);
+      },
+      onUserTurnFinalized: (text) => {
+        setConversation((prev) => [
+          ...prev,
+          {
+            id: `usr-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sender: 'user',
+            text,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            viaLive: true,
+          },
+        ]);
+      },
+      onModelTurnFinalized: (text, wavBase64) => {
+        setConversation((prev) => [
+          ...prev,
+          {
+            id: `ai-live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            sender: 'assistant',
+            text,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            wavBase64,
+            viaLive: true,
+          },
+        ]);
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (isOpen) {
+      liveVoiceClient.checkMicPermission();
+    } else {
+      liveVoiceClient.disconnect();
       voiceAgent.stop();
-      setLiveTranscript('');
     }
   }, [isOpen]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [conversation, liveTranscript, isProcessing, voiceState.isPlaying, voiceState.isTranscribing]);
+  }, [
+    conversation,
+    liveState.liveUserTranscript,
+    liveState.liveModelTranscript,
+    liveState.isModelSpeaking,
+    isProcessing,
+    voiceState.isPlaying,
+  ]);
 
   if (!isOpen) return null;
 
   const currentEquipment = equipmentList.find((e) => e.equipmentId === selectedEquipmentId) || equipmentList[0];
+  const isLiveConnected = liveState.status === 'connected';
+  const isLiveConnecting = liveState.status === 'connecting';
+  const isLiveReconnecting = liveState.status === 'reconnecting';
+  const isLiveBusy = isLiveConnecting || isLiveReconnecting;
+  const activeOrbSpeaking = liveState.isModelSpeaking || voiceState.isPlaying;
 
-  const activeStage: PipelineStage = voiceState.isListening
-    ? 'mic'
-    : voiceState.isTranscribing
-    ? 'stt'
-    : isProcessing
-    ? 'llm'
-    : voiceState.isLoading || voiceState.isPlaying
-    ? 'tts'
-    : 'idle';
+  const startLiveWithConfig = async (overrides?: {
+    voiceName?: string;
+    outputMode?: AudioOutputMode;
+    language?: VoiceLanguage;
+  }) => {
+    voiceAgent.stop();
+    voiceAgent.unlockAudio();
+    if (voiceAgent.getState().responseMode !== 'audio-text') {
+      voiceAgent.setResponseMode('audio-text');
+    }
 
-  const handleUserQuery = async (queryText?: string, viaVoice = false) => {
+    await liveVoiceClient.connect({
+      voiceName: overrides?.voiceName ?? selectedVoice,
+      outputMode: overrides?.outputMode ?? outputMode,
+      language: overrides?.language ?? language,
+      equipmentContext: currentEquipment,
+      withMic: true,
+    });
+  };
+
+  const handleToggleLiveSession = async () => {
+    if (isLiveConnected || isLiveBusy) {
+      liveVoiceClient.disconnect();
+      return;
+    }
+    await startLiveWithConfig();
+  };
+
+  const handleUserQuery = async (queryText?: string) => {
     const q = (queryText ?? inputText).trim();
     if (!q || isProcessing) return;
 
     const currentState = voiceAgent.getState();
     const activeLang = currentState.language;
 
+    // When Gemini Live is active in Audio + Text mode, send directly into the live WebSocket stream
+    if (isLiveConnected && currentState.responseMode === 'audio-text') {
+      const sent = liveVoiceClient.sendText(q);
+      if (sent) {
+        setConversation((prev) => [
+          ...prev,
+          {
+            id: `usr-live-${Date.now()}`,
+            sender: 'user',
+            text: q,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            language: activeLang,
+            viaLive: true,
+          },
+        ]);
+        if (!queryText) setInputText('');
+        return;
+      }
+    }
+
+    // Otherwise use Gemini 4 Hydrogen (/api/chat) for text reasoning
     voiceAgent.stop();
     if (currentState.responseMode === 'audio-text') {
       voiceAgent.unlockAudio();
@@ -156,12 +242,9 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
       text: q,
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       language: activeLang,
-      viaVoice,
     };
 
-    const nextHistory = [...conversationRef.current, userTurn];
-    setConversation(nextHistory);
-    setLiveTranscript('');
+    setConversation((prev) => [...prev, userTurn]);
     if (!queryText) setInputText('');
     setIsProcessing(true);
 
@@ -192,15 +275,16 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
           : 'Unable to generate a response right now. Please try again.');
 
       const aiTurnId = `ai-${Date.now()}`;
-      const aiTurn: VoiceTurn = {
-        id: aiTurnId,
-        sender: 'assistant',
-        text: replyText,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        language: replyLang,
-      };
-
-      setConversation((prev) => [...prev, aiTurn]);
+      setConversation((prev) => [
+        ...prev,
+        {
+          id: aiTurnId,
+          sender: 'assistant',
+          text: replyText,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          language: replyLang,
+        },
+      ]);
       setIsProcessing(false);
 
       if (voiceAgent.getState().responseMode === 'audio-text') {
@@ -214,74 +298,39 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
     } catch (err) {
       console.error('Assistant query error:', err);
       setIsProcessing(false);
-      const fallbackId = `ai-err-${Date.now()}`;
-      const fallbackText =
-        activeLang === 'bn-IN'
-          ? 'সার্ভারের সাথে সংযোগ করতে সমস্যা হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
-          : activeLang === 'hi-IN'
-          ? 'सर्वर से कनेक्ट करने में समस्या हुई। कृपया दोबारा प्रयास करें।'
-          : 'Connection issue while contacting the assistant. Please check your connection and try again.';
-
       setConversation((prev) => [
         ...prev,
         {
-          id: fallbackId,
+          id: `ai-err-${Date.now()}`,
           sender: 'assistant',
-          text: fallbackText,
+          text: 'Connection issue while contacting the assistant. Please try again.',
           timestamp: 'Now',
           language: activeLang,
         },
       ]);
-
-      if (voiceAgent.getState().responseMode === 'audio-text') {
-        voiceAgent.speak(fallbackText, {
-          messageId: fallbackId,
-          voiceName: currentState.voiceName,
-          outputMode: currentState.audioOutputMode,
-          language: activeLang,
-        });
-      }
     }
-  };
-
-  const handleMicToggle = async () => {
-    if (voiceState.isListening) {
-      voiceAgent.stopListening();
-      return;
-    }
-
-    if (voiceState.isTranscribing || isProcessing) return;
-
-    voiceAgent.stop();
-    voiceAgent.unlockAudio();
-    if (voiceState.responseMode !== 'audio-text') {
-      voiceAgent.setResponseMode('audio-text');
-    }
-
-    setLiveTranscript('');
-
-    await voiceAgent.startListening(
-      (transcript, isFinal) => {
-        setLiveTranscript(transcript);
-        if (isFinal && transcript.trim()) {
-          handleUserQuery(transcript.trim(), true);
-        }
-      },
-      () => {},
-      (err) => {
-        console.warn('Voice capture notice:', err);
-      }
-    );
   };
 
   const handleOutputModeChange = (mode: AudioOutputMode) => {
     setOutputMode(mode);
     voiceAgent.setAudioOutputMode(mode);
+    liveVoiceClient.setOutputMode(mode);
   };
 
   const handleLanguageChange = (lang: VoiceLanguage) => {
     setLanguage(lang);
     voiceAgent.setLanguage(lang);
+    if (isLiveConnected) {
+      startLiveWithConfig({ language: lang });
+    }
+  };
+
+  const handleVoiceChange = (voiceName: string) => {
+    setSelectedVoice(voiceName);
+    voiceAgent.setVoiceName(voiceName);
+    if (isLiveConnected) {
+      startLiveWithConfig({ voiceName });
+    }
   };
 
   const handleTestSpeaker = () => {
@@ -291,32 +340,25 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
       messageId: 'speaker-test',
       voiceName: selectedVoice,
       outputMode,
-      language: language === 'auto' ? 'bn-IN' : language,
+      language: language === 'auto' ? 'en-IN' : language,
       forceRefresh: true,
     });
   };
-
-  const pipelineSteps: { id: Exclude<PipelineStage, 'idle'>; label: string; sub: string; icon: React.ComponentType<{ className?: string }> }[] = [
-    { id: 'mic', label: '1. Microphone', sub: 'বাংলা / हिन्दी / EN', icon: Mic },
-    { id: 'stt', label: '2. Voice → Text', sub: 'Speech Recognition', icon: MessageSquareText },
-    { id: 'llm', label: '3. Gemini AI', sub: 'Understands & Replies', icon: Brain },
-    { id: 'tts', label: '4. Answer → Voice', sub: 'Text-to-Speech', icon: Volume2 },
-  ];
 
   const projectPrompts: Record<ProjectCategory, { prompts: { text: string; sub: string }[] }> = {
     'nhai-road': {
       prompts: [
         {
-          text: 'এক্সকাভেটর বেশি ডিজেল খাচ্ছে কেন এবং কী কী চেক করতে হবে?',
-          sub: 'বাংলা প্রশ্ন • Diesel variance, air/fuel filter, injector & relief valve check',
-        },
-        {
           text: 'Vögele Super 1800-3 sensor paver electric screed heating fault during bituminous laydown',
           sub: 'Screed plate temp (165°C), Niveltronic 3D ski sensor calibration',
         },
         {
+          text: 'এক্সকাভেটর বেশি ডিজেল খাচ্ছে কেন এবং কী কী চেক করতে হবে?',
+          sub: 'বাংলা • Diesel variance, air/fuel filter, injector & relief valve check',
+        },
+        {
           text: 'Hot Mix Plant 160 TPH का burner बार-बार trip हो रहा है, क्या जांच करें?',
-          sub: 'हिन्दी प्रश्न • Flame sensor, heavy oil preheat (105°C), baghouse ΔP',
+          sub: 'हिन्दी • Flame sensor, heavy oil preheat (105°C), baghouse ΔP',
         },
         {
           text: 'Hamm 311 compactor vibration frequency drop at high amplitude',
@@ -336,7 +378,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
         },
         {
           text: 'মেট্রো টানেলের TBM টেইল স্কিন গ্রিস প্রেসার কমে গেলে কী করণীয়?',
-          sub: 'বাংলা প্রশ্ন • Grease pump pressure (4 bar), wire brush seal, grout gel time',
+          sub: 'বাংলা • Grease pump pressure (4 bar), wire brush seal, grout gel time',
         },
         {
           text: 'Elevated metro pier segment gantry crane trolley rail deflection and limit switch fault',
@@ -347,16 +389,16 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
     'bridge-making': {
       prompts: [
         {
-          text: 'পাইলিং রিগের কেলি বার ৩৮ মিটার গভীরতায় শক্ত পাথরে আটকে যাচ্ছে, সমাধান কী?',
-          sub: 'বাংলা প্রশ্ন • Rotary head torque (280 kNm), mast relief, polymer mud sand <1.5%',
-        },
-        {
           text: 'Calculate bridge piling machinery budget from BOQ (300 piles × 35m = 10,500m)',
           sub: 'BOQ-first rig count (1.2 rigs), 6-part budget structure, and ₹/m cost',
         },
         {
+          text: 'পাইলিং রিগের কেলি বার ৩৮ মিটার গভীরতায় শক্ত পাথরে আটকে যাচ্ছে, সমাধান কী?',
+          sub: 'বাংলা • Rotary head torque (280 kNm), mast relief, polymer mud sand <1.5%',
+        },
+        {
           text: '250T crawler crane का LMI anti-two-block sensor barge पर trip हो रहा है',
-          sub: 'हिन्दी प्रश्न • Pontoon heel angle (<1.5°), boom angle transducer, SWL limit',
+          sub: 'हिन्दी • Pontoon heel angle (<1.5°), boom angle transducer, SWL limit',
         },
         {
           text: 'Freyssinet multi-strand prestressing jack elongation variance exceeding ±5%',
@@ -376,7 +418,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
         },
         {
           text: 'পাইপলাইনের ২৪ ঘণ্টার হাইড্রোস্ট্যাটিক টেস্টে প্রেসার কমে গেলে কীভাবে লিক খুঁজব?',
-          sub: 'বাংলা প্রশ্ন • 1.5x MAOP holding test, temp-pressure log, pigging check',
+          sub: 'বাংলা • 1.5x MAOP holding test, temp-pressure log, pigging check',
         },
         {
           text: 'CRC Evans 48-inch hydraulic pipe bending machine mandrel seal leakage',
@@ -393,8 +435,8 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between border-b border-slate-800 px-5 py-3.5 bg-slate-900/90 gap-3">
           <div className="flex items-center space-x-3">
             <div className="relative flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-500 via-orange-500 to-amber-600 text-slate-950 shadow-lg shadow-amber-500/30 shrink-0">
-              {voiceState.isListening ? (
-                <Mic className="h-5 w-5 stroke-[2.5] animate-pulse" />
+              {isLiveConnected ? (
+                <Radio className="h-5 w-5 stroke-[2.5] animate-pulse" />
               ) : voiceState.responseMode === 'text-only' ? (
                 <FileText className="h-5 w-5 stroke-[2.5]" />
               ) : outputMode === 'headphone' ? (
@@ -402,22 +444,39 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
               ) : (
                 <Speaker className="h-5 w-5 stroke-[2.5]" />
               )}
-              {(voiceState.isListening || voiceState.isPlaying) && (
+              {(isLiveConnected || activeOrbSpeaking) && (
                 <span className="absolute -top-1 -right-1 flex h-3 w-3 rounded-full bg-emerald-500 ring-2 ring-slate-950 animate-pulse" />
               )}
             </div>
             <div>
-              <h2 className="text-sm sm:text-base font-black tracking-wide text-white">
-                PLANTMITRA Voice Agent
-              </h2>
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm sm:text-base font-black tracking-wide text-white">
+                  PLANTMITRA Gemini Live Voice
+                </h2>
+                <span
+                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                    isLiveConnected
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : isLiveReconnecting
+                      ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                      : 'bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                >
+                  {isLiveConnected
+                    ? `Live • ${liveState.modelName}`
+                    : isLiveReconnecting
+                    ? `Reconnecting ${liveState.reconnectAttempt}/${liveState.maxReconnectAttempts}`
+                    : LIVE_VOICE_MODEL}
+                </span>
+              </div>
               <p className="text-[11px] text-slate-400">
-                বাংলা • हिन्दी • English &nbsp;|&nbsp; Mic → Speech Recognition → Gemini AI → Voice Output
+                Two-way real-time voice ({LIVE_VOICE_MODEL}) • Text reasoning (gemini-4-hydrogen) • Auto reconnect
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {/* Language Switcher: Auto / বাংলা / हिन्दी / English */}
+            {/* Language Switcher */}
             <div
               className="flex items-center rounded-xl bg-slate-950 p-1 border border-slate-800 text-xs"
               role="group"
@@ -453,20 +512,21 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                     ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Speak replies aloud and show text"
               >
                 <Volume2 className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Audio + Text</span>
               </button>
               <button
                 type="button"
-                onClick={() => voiceAgent.setResponseMode('text-only')}
+                onClick={() => {
+                  liveVoiceClient.disconnect();
+                  voiceAgent.setResponseMode('text-only');
+                }}
                 className={`flex items-center space-x-1 px-2.5 py-1 rounded-lg font-bold text-[11px] transition-all cursor-pointer ${
                   voiceState.responseMode === 'text-only'
                     ? 'bg-slate-200 text-slate-950'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Silent text-only replies"
               >
                 <FileText className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Text Only</span>
@@ -483,7 +543,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Normal Speaker Mode (No Headphone) - Boosted Loudspeaker"
+                title="Normal Speaker Mode (1.45x Loudspeaker Boost)"
               >
                 <Speaker className="h-3.5 w-3.5" />
                 <span className="hidden md:inline">Speaker</span>
@@ -496,7 +556,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                     : 'text-slate-400 hover:text-white'
                 }`}
-                title="Headphone Mode - Crisp Close-Mic Gents Voice"
+                title="Headphone Mode"
               >
                 <Headphones className="h-3.5 w-3.5" />
                 <span className="hidden md:inline">Headphone</span>
@@ -507,7 +567,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
               type="button"
               onClick={handleTestSpeaker}
               className="rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1.5 text-[11px] font-bold text-emerald-300 hover:bg-emerald-500/20 flex items-center space-x-1 cursor-pointer"
-              title="Test speaker output in selected language"
+              title="Test speaker output"
             >
               <Volume2 className="h-3.5 w-3.5" />
               <span className="hidden xl:inline">Test Speaker</span>
@@ -529,12 +589,12 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
             <button
               type="button"
               onClick={() => {
-                voiceAgent.stopListening();
+                liveVoiceClient.disconnect();
                 voiceAgent.stop();
                 onClose();
               }}
               className="rounded-xl border border-slate-800 bg-slate-900 p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer"
-              title="Close Voice Agent"
+              title="Close"
             >
               <X className="h-4 w-4" />
             </button>
@@ -546,14 +606,11 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
           <div className="border-b border-slate-800 bg-slate-900/95 px-6 py-4 text-xs grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-[11px] font-bold text-slate-400 uppercase mb-1">
-                Voice Persona (Gents / Studio)
+                Voice Persona (Gemini Live &amp; Replay)
               </label>
               <select
                 value={selectedVoice}
-                onChange={(e) => {
-                  setSelectedVoice(e.target.value);
-                  voiceAgent.setVoiceName(e.target.value);
-                }}
+                onChange={(e) => handleVoiceChange(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-slate-200 focus:outline-none focus:border-amber-500 font-medium"
               >
                 <option value="Fenrir">Fenrir (Senior Chief P&amp;M Engineer — Gents, Default)</option>
@@ -566,7 +623,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
 
             <div>
               <label className="block text-[11px] font-bold text-slate-400 uppercase mb-1">
-                Speaking Speed ({speedRate.toFixed(2)}x)
+                Replay Speed ({speedRate.toFixed(2)}x)
               </label>
               <input
                 type="range"
@@ -582,7 +639,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 className="w-full accent-amber-500 cursor-pointer"
               />
               <div className="flex justify-between text-[10px] text-slate-500 mt-0.5">
-                <span>0.8x (Slow &amp; Clear)</span>
+                <span>0.8x (Slow)</span>
                 <span>1.0x (Normal)</span>
                 <span>1.4x (Fast)</span>
               </div>
@@ -590,48 +647,59 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
           </div>
         )}
 
-        {/* Main Scrollable Content */}
+        {/* Main Scrollable Area */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
-          {/* Central Mic Orb + Live 4-Stage Pipeline */}
+          {/* Central Gemini Live Orb */}
           <div className="flex flex-col items-center justify-center p-5 rounded-3xl border border-slate-800 bg-slate-900/45 relative overflow-hidden">
             <div
               className={`absolute h-52 w-52 rounded-full blur-3xl transition-all duration-500 pointer-events-none ${
-                activeStage === 'mic'
-                  ? 'bg-red-500/25 scale-125'
-                  : activeStage === 'stt' || activeStage === 'llm'
-                  ? 'bg-amber-500/25 scale-125'
-                  : activeStage === 'tts'
-                  ? 'bg-emerald-500/25 scale-125'
+                isLiveConnected
+                  ? activeOrbSpeaking
+                    ? 'bg-amber-500/25 scale-125'
+                    : liveState.isMuted
+                    ? 'bg-red-500/15 scale-100'
+                    : 'bg-emerald-500/25 scale-125'
+                  : isLiveBusy
+                  ? 'bg-amber-500/20 scale-110'
                   : 'bg-slate-800/20 scale-100'
               }`}
             />
 
             <button
               type="button"
-              onClick={handleMicToggle}
-              disabled={voiceState.isTranscribing || isProcessing}
-              className="relative mb-4 flex items-center justify-center cursor-pointer group focus:outline-none disabled:cursor-wait"
-              title={voiceState.isListening ? 'Stop recording and send' : 'Tap to speak in বাংলা, हिन्दी, or English'}
+              onClick={handleToggleLiveSession}
+              className="relative mb-4 flex items-center justify-center cursor-pointer group focus:outline-none"
+              title={isLiveConnected ? 'End Gemini Live conversation' : 'Tap to start real-time Gemini Live voice'}
             >
               <div
                 className={`flex h-20 w-20 items-center justify-center rounded-full transition-all duration-300 shadow-2xl ${
-                  voiceState.isListening
-                    ? 'bg-gradient-to-tr from-red-600 to-orange-500 shadow-red-600/50 ring-4 ring-red-500/40 scale-105'
-                    : voiceState.isTranscribing || isProcessing || voiceState.isLoading
+                  isLiveBusy || voiceState.isLoading
                     ? 'bg-amber-500/20 border-2 border-amber-400'
-                    : voiceState.isPlaying
-                    ? 'bg-gradient-to-tr from-emerald-500 to-teal-500 shadow-emerald-500/50 ring-4 ring-emerald-500/35'
+                    : isLiveConnected
+                    ? activeOrbSpeaking
+                      ? 'bg-gradient-to-tr from-amber-500 via-orange-500 to-amber-600 shadow-amber-500/50 ring-4 ring-amber-500/40'
+                      : liveState.isMuted
+                      ? 'bg-slate-800 border-2 border-red-500/60'
+                      : 'bg-gradient-to-tr from-emerald-500 via-teal-500 to-emerald-600 shadow-emerald-500/45 ring-4 ring-emerald-500/35'
                     : voiceState.responseMode === 'text-only'
                     ? 'bg-slate-800 border-2 border-slate-700 group-hover:border-amber-400'
-                    : 'bg-gradient-to-tr from-amber-500 via-orange-500 to-amber-600 shadow-amber-500/35 group-hover:scale-105'
+                    : 'bg-gradient-to-tr from-emerald-500 to-teal-500 shadow-emerald-500/30 group-hover:scale-105'
                 }`}
               >
-                {voiceState.isTranscribing || isProcessing || voiceState.isLoading ? (
+                {isLiveBusy || voiceState.isLoading ? (
                   <Loader2 className="h-9 w-9 text-amber-400 animate-spin" />
-                ) : voiceState.isListening ? (
-                  <MicOff className="h-9 w-9 text-white animate-pulse" />
-                ) : voiceState.isPlaying ? (
-                  <Volume2 className="h-9 w-9 text-slate-950 animate-pulse" />
+                ) : activeOrbSpeaking ? (
+                  outputMode === 'headphone' ? (
+                    <Headphones className="h-9 w-9 text-slate-950 animate-pulse" />
+                  ) : (
+                    <Volume2 className="h-9 w-9 text-slate-950 animate-pulse" />
+                  )
+                ) : isLiveConnected ? (
+                  liveState.isMuted ? (
+                    <MicOff className="h-9 w-9 text-red-400" />
+                  ) : (
+                    <Mic className="h-9 w-9 text-slate-950 stroke-[2.5] animate-pulse" />
+                  )
                 ) : voiceState.responseMode === 'text-only' ? (
                   <VolumeX className="h-9 w-9 text-slate-300" />
                 ) : (
@@ -639,18 +707,18 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 )}
               </div>
 
-              {(voiceState.isListening || voiceState.isPlaying) && (
+              {(isLiveConnected || activeOrbSpeaking) && (
                 <div className="absolute flex space-x-1.5 items-center justify-center -bottom-3">
                   {[0.35, 0.65, 0.9, 1.0, 0.9, 0.65, 0.35].map((mult, i) => {
-                    const barHeight = voiceState.isPlaying
+                    const barHeight = activeOrbSpeaking
                       ? Math.round(22 * mult)
-                      : Math.max(6, Math.round(6 + (voiceState.micLevel / 100) * 28 * mult));
+                      : Math.max(6, Math.round(6 + (liveState.micLevel / 100) * 28 * mult));
                     return (
                       <span
                         key={i}
                         style={{ height: `${barHeight}px` }}
                         className={`w-1.5 rounded-full transition-all duration-100 ${
-                          voiceState.isListening ? 'bg-red-400' : 'bg-emerald-400 animate-bounce'
+                          activeOrbSpeaking ? 'bg-amber-400 animate-bounce' : 'bg-emerald-400'
                         }`}
                       />
                     );
@@ -661,35 +729,104 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
 
             <div className="text-center z-10">
               <h3 className="text-sm font-black text-white tracking-wide">
-                {voiceState.isListening
-                  ? 'শুনছি... কথা বলুন (Listening — Tap to stop & send)'
-                  : voiceState.isTranscribing
-                  ? 'কথা থেকে টেক্সট তৈরি হচ্ছে... (Converting Voice → Text)'
+                {isLiveConnecting
+                  ? 'Connecting to Gemini Live WebSocket...'
+                  : isLiveReconnecting
+                  ? `Reconnecting automatically (attempt ${liveState.reconnectAttempt} of ${liveState.maxReconnectAttempts})...`
+                  : isLiveConnected
+                  ? liveState.isModelSpeaking
+                    ? `PlantMitra Speaking (${selectedVoice}) — Speak anytime to interrupt`
+                    : liveState.isMuted
+                    ? 'Microphone Muted — Unmute or Type Below'
+                    : 'LIVE — Speak Naturally (Auto Speaker Playback Active)'
                   : isProcessing
-                  ? 'Gemini উত্তর তৈরি করছে... (Thinking)'
-                  : voiceState.isLoading
-                  ? 'ভয়েস তৈরি হচ্ছে... (Preparing Speech Audio)'
+                  ? 'Generating reply with Gemini 4 Hydrogen...'
                   : voiceState.isPlaying
-                  ? `উত্তর বলছে — ${selectedVoice} (${outputMode === 'speaker' ? 'Normal Speaker' : 'Headphone'})`
-                  : 'মাইক্রোফোনে ট্যাপ করে কথা বলুন • Tap Mic to Speak'}
+                  ? `Playing audio (${selectedVoice})...`
+                  : 'Tap Mic or "Start Live Voice" for Real-Time Two-Way Conversation'}
               </h3>
 
               <p className="text-xs text-slate-400 mt-1 max-w-2xl mx-auto">
-                {liveTranscript
-                  ? `“${liveTranscript}”`
-                  : `Active Machine: ${currentEquipment.equipmentId} – ${currentEquipment.make} ${currentEquipment.model} (${currentEquipment.capacity})`}
+                {liveState.liveUserTranscript
+                  ? `You: “${liveState.liveUserTranscript}”`
+                  : liveState.liveModelTranscript
+                  ? `PlantMitra: “${liveState.liveModelTranscript}”`
+                  : `Active Machine: ${currentEquipment.equipmentId} – ${currentEquipment.make} ${currentEquipment.model} (${currentEquipment.capacity})${
+                      isLiveConnected && liveState.latencyMs ? ` • ${liveState.latencyMs}ms first audio` : ''
+                    }`}
               </p>
 
-              {(voiceState.micError || voiceState.audioError) && (
-                <div className="mt-2.5 inline-flex items-center space-x-2 rounded-xl border border-red-500/40 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
+              {liveState.micPermission === 'denied' && !liveState.error && (
+                <div className="mt-2.5 inline-flex items-center space-x-2 rounded-xl border border-amber-500/40 bg-amber-950/60 px-3 py-1.5 text-xs text-amber-200">
+                  <AlertCircle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+                  <span>Microphone access is blocked. Allow microphone permission in browser settings (lock icon).</span>
+                </div>
+              )}
+
+              {(liveState.error || voiceState.audioError) && (
+                <div className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 rounded-xl border border-red-500/40 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
                   <AlertCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />
-                  <span>{voiceState.micError || voiceState.audioError}</span>
+                  <span>{liveState.error || voiceState.audioError}</span>
+                  {liveState.status === 'error' && (
+                    <button
+                      type="button"
+                      onClick={() => liveVoiceClient.reconnectNow()}
+                      className="rounded-lg bg-amber-500 px-2.5 py-0.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400 flex items-center space-x-1 cursor-pointer"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      <span>Reconnect</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
 
-            {/* Playback Quick Controls */}
-            {voiceState.isPlaying && (
+            {/* Active Live Session Action Controls */}
+            {(isLiveConnected || isLiveBusy) && (
+              <div className="mt-3 flex flex-wrap items-center justify-center gap-2 z-10">
+                {isLiveConnected && (
+                  <button
+                    type="button"
+                    onClick={() => liveVoiceClient.setMuted(!liveState.isMuted)}
+                    className={`rounded-xl border px-3.5 py-1.5 text-xs font-bold flex items-center space-x-1.5 cursor-pointer transition-colors ${
+                      liveState.isMuted
+                        ? 'bg-red-500/20 border-red-500/50 text-red-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                    }`}
+                  >
+                    {liveState.isMuted ? (
+                      <MicOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Mic className="h-3.5 w-3.5 text-emerald-400" />
+                    )}
+                    <span>{liveState.isMuted ? 'Unmute Mic' : 'Mute Mic'}</span>
+                  </button>
+                )}
+
+                {liveState.isModelSpeaking && (
+                  <button
+                    type="button"
+                    onClick={() => liveVoiceClient.clearPlaybackQueue()}
+                    className="rounded-xl bg-amber-500/20 border border-amber-500/50 px-3.5 py-1.5 text-xs font-bold text-amber-300 hover:bg-amber-500/30 flex items-center space-x-1.5 cursor-pointer"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current" />
+                    <span>Silence AI Turn</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => liveVoiceClient.disconnect()}
+                  className="rounded-xl bg-red-950 border border-red-800 px-3.5 py-1.5 text-xs font-bold text-red-300 hover:bg-red-900 flex items-center space-x-1.5 cursor-pointer"
+                >
+                  <PhoneOff className="h-3.5 w-3.5" />
+                  <span>End Live Session</span>
+                </button>
+              </div>
+            )}
+
+            {/* Replay Audio Pause/Resume Controls when playing saved clip */}
+            {!isLiveConnected && voiceState.isPlaying && (
               <div className="mt-3 flex items-center space-x-2 z-10">
                 <button
                   type="button"
@@ -710,7 +847,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
               </div>
             )}
 
-            {voiceState.isPaused && (
+            {!isLiveConnected && voiceState.isPaused && (
               <div className="mt-3 flex items-center space-x-2 z-10">
                 <button
                   type="button"
@@ -732,45 +869,15 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 </button>
               </div>
             )}
-
-            {/* Live 4-Stage Voice Pipeline Bar */}
-            <div className="mt-4 w-full grid grid-cols-2 md:grid-cols-4 gap-2 z-10">
-              {pipelineSteps.map((step, idx) => {
-                const Icon = step.icon;
-                const isActive = activeStage === step.id;
-                const activeClasses =
-                  step.id === 'mic'
-                    ? 'border-red-500/60 bg-red-500/15 text-red-200'
-                    : step.id === 'tts'
-                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200'
-                    : 'border-amber-500/60 bg-amber-500/15 text-amber-200';
-                return (
-                  <div
-                    key={step.id}
-                    className={`relative flex items-center space-x-2.5 rounded-xl border px-3 py-2 transition-all ${
-                      isActive
-                        ? activeClasses
-                        : 'border-slate-800/90 bg-slate-950/60 text-slate-400'
-                    }`}
-                  >
-                    <Icon className={`h-4 w-4 shrink-0 ${isActive ? 'animate-pulse' : 'text-slate-500'}`} />
-                    <div className="min-w-0">
-                      <div className="text-[11px] font-bold truncate">{step.label}</div>
-                      <div className="text-[10px] opacity-75 truncate">{step.sub}</div>
-                    </div>
-                    {idx < pipelineSteps.length - 1 && (
-                      <ArrowRight className="hidden md:block absolute -right-2.5 h-3.5 w-3.5 text-slate-600 bg-slate-950 rounded-full z-10" />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
           </div>
 
           {/* Conversation Transcript */}
           <div className="space-y-3">
-            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800 pb-1.5">
-              Conversation
+            <h4 className="text-xs font-bold text-slate-400 uppercase tracking-wider border-b border-slate-800 pb-1.5 flex items-center justify-between">
+              <span>Conversation Transcript</span>
+              <span className="text-[10px] text-slate-500 font-normal">
+                {isLiveConnected ? `Streaming via ${liveState.modelName}` : 'Typed queries use gemini-4-hydrogen'}
+              </span>
             </h4>
 
             {conversation.map((turn) => {
@@ -781,12 +888,16 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
 
               const triggerTurnPlayback = () => {
                 voiceAgent.unlockAudio();
-                voiceAgent.speak(turn.text, {
-                  messageId: turn.id,
-                  voiceName: selectedVoice,
-                  outputMode,
-                  language: turn.language || language,
-                });
+                if (turn.wavBase64) {
+                  voiceAgent.playWavBase64Clip(turn.wavBase64, turn.text, turn.id);
+                } else {
+                  voiceAgent.speak(turn.text, {
+                    messageId: turn.id,
+                    voiceName: selectedVoice,
+                    outputMode,
+                    language: turn.language || language,
+                  });
+                }
               };
 
               return (
@@ -802,21 +913,25 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                     <span className="font-bold uppercase tracking-wider flex items-center space-x-1.5">
                       {turn.sender === 'user' ? (
                         <>
-                          {turn.viaVoice ? (
-                            <Mic className="h-3 w-3 text-amber-400" />
+                          {turn.viaLive ? (
+                            <Mic className="h-3 w-3 text-emerald-400" />
                           ) : (
                             <User className="h-3 w-3 text-amber-400" />
                           )}
-                          <span>You {turn.viaVoice ? '(Voice)' : ''}</span>
+                          <span>You {turn.viaLive ? '(Live)' : ''}</span>
                         </>
                       ) : (
                         <>
-                          {outputMode === 'headphone' ? (
+                          {turn.viaLive ? (
+                            <Radio className="h-3 w-3 text-emerald-400" />
+                          ) : outputMode === 'headphone' ? (
                             <Headphones className="h-3 w-3 text-amber-400" />
                           ) : (
                             <Speaker className="h-3 w-3 text-amber-400" />
                           )}
-                          <span>PlantMitra ({selectedVoice})</span>
+                          <span>
+                            PlantMitra ({selectedVoice} • {turn.viaLive ? 'Gemini Live' : 'Gemini 4 Hydrogen'})
+                          </span>
                         </>
                       )}
                     </span>
@@ -831,7 +946,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                         <>
                           <span className="inline-flex items-center space-x-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 px-2.5 py-1 text-[11px] font-bold text-amber-300">
                             <Loader2 className="h-3 w-3 animate-spin" />
-                            <span>Preparing Voice...</span>
+                            <span>Preparing Audio...</span>
                           </span>
                           <button
                             type="button"
@@ -910,12 +1025,12 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
             <div ref={messagesEndRef} />
           </div>
 
-          {/* Quick Infrastructure Prompts (Bengali / Hindi / English) */}
+          {/* Quick Infrastructure Prompts */}
           <div className="space-y-2.5 pt-1">
             <div className="flex items-center justify-between border-b border-slate-800 pb-1.5">
               <div className="flex items-center space-x-2 text-xs font-bold uppercase text-slate-300">
                 <Compass className="h-4 w-4 text-amber-400" />
-                <span>Quick Field Questions (Tap to Ask &amp; Hear)</span>
+                <span>Quick Field Questions (Click to Ask)</span>
               </div>
               <span className="text-[10px] text-slate-500 font-mono">IRC / MORTH / RDSO</span>
             </div>
@@ -949,7 +1064,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 <button
                   key={idx}
                   type="button"
-                  onClick={() => handleUserQuery(q.text, false)}
+                  onClick={() => handleUserQuery(q.text)}
                   className="flex flex-col text-left p-3 rounded-xl border border-slate-800 bg-slate-900/60 hover:bg-amber-500/10 hover:border-amber-500/50 transition-all cursor-pointer group"
                 >
                   <div className="flex items-start space-x-2">
@@ -965,39 +1080,41 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
           </div>
         </div>
 
-        {/* Bottom Voice + Text Input Bar */}
+        {/* Bottom Gemini Live + Text Input Bar */}
         <div className="border-t border-slate-800 bg-slate-900/95 p-4">
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              handleUserQuery(undefined, false);
+              handleUserQuery();
             }}
             className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
           >
             <button
               type="button"
-              onClick={handleMicToggle}
-              disabled={voiceState.isTranscribing || isProcessing}
+              onClick={handleToggleLiveSession}
+              disabled={isProcessing}
               className={`flex items-center justify-center space-x-2 rounded-xl px-4 py-3 text-xs font-black tracking-wide shadow-lg transition-all cursor-pointer shrink-0 disabled:opacity-50 ${
-                voiceState.isListening
-                  ? 'bg-red-600 text-white shadow-red-600/30 hover:bg-red-500 animate-pulse'
-                  : 'bg-gradient-to-r from-amber-500 to-orange-500 text-slate-950 shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400'
+                isLiveConnected
+                  ? 'bg-red-600 text-white shadow-red-600/30 hover:bg-red-500'
+                  : isLiveBusy
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                  : 'bg-gradient-to-r from-emerald-500 to-teal-500 text-slate-950 shadow-emerald-500/25 hover:from-emerald-400 hover:to-teal-400'
               }`}
             >
-              {voiceState.isTranscribing ? (
+              {isLiveBusy ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  <span>Voice → Text...</span>
+                  <span>{isLiveReconnecting ? 'Reconnecting...' : 'Connecting...'}</span>
                 </>
-              ) : voiceState.isListening ? (
+              ) : isLiveConnected ? (
                 <>
-                  <MicOff className="h-4 w-4" />
-                  <span>Stop &amp; Send</span>
+                  <PhoneOff className="h-4 w-4" />
+                  <span>End Live</span>
                 </>
               ) : (
                 <>
                   <Mic className="h-4 w-4 stroke-[2.5]" />
-                  <span>কথা বলুন / Speak</span>
+                  <span>Start Live Voice</span>
                 </>
               )}
             </button>
@@ -1007,9 +1124,9 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
               value={inputText}
               onChange={(e) => setInputText(e.target.value)}
               placeholder={
-                voiceState.isListening
-                  ? 'Listening... speak in বাংলা, हिन्दी, or English...'
-                  : 'Type your question in বাংলা, हिन्दी, or English...'
+                isLiveConnected
+                  ? 'Speak directly into your mic, or type to send to Gemini Live...'
+                  : 'Type a question (Gemini 4 Hydrogen) or start Live Voice...'
               }
               className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
             />
@@ -1017,7 +1134,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
             <button
               type="submit"
               disabled={!inputText.trim() || isProcessing}
-              className="flex items-center justify-center space-x-1.5 rounded-xl bg-slate-100 px-4 py-3 text-xs font-bold text-slate-950 hover:bg-white disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+              className="flex items-center justify-center space-x-1.5 rounded-xl bg-amber-500 px-4 py-3 text-xs font-bold text-slate-950 hover:bg-amber-400 disabled:opacity-40 transition-colors cursor-pointer shrink-0"
             >
               <Send className="h-4 w-4 stroke-[2.5]" />
               <span>Send</span>

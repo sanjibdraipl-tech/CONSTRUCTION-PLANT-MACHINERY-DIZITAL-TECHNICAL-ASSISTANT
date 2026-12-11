@@ -191,10 +191,10 @@ export const TopBar: React.FC<TopBarProps> = ({
         <button
           onClick={onOpenVoiceAgent}
           className="flex items-center space-x-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-bold text-emerald-300 shadow-sm hover:bg-emerald-500/20 hover:text-emerald-200 transition-all cursor-pointer"
-          title="PlantMitra AI Voice Agent - Speak in বাংলা, हिन्दी, or English"
+          title="PlantMitra Gemini Live Voice - Real-time two-way conversation (English, हिन्दी, বাংলা)"
         >
           <Mic className="h-3.5 w-3.5 text-emerald-400 stroke-[2.5]" />
-          <span className="hidden md:inline">Voice Agent</span>
+          <span className="hidden md:inline">Gemini Live Voice</span>
         </button>
 
         {/* Notifications Icon & Dropdown */}

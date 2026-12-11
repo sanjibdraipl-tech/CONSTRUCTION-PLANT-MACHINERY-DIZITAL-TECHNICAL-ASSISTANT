@@ -1,7 +1,7 @@
 /**
  * PLANT AND MACHINERY - Full Two-Way Audio & Text Engine
  * Supports:
- * - Reliable Microphone Voice Input (MediaRecorder + Gemini 3.5 Transcribe + SpeechRecognition live captions/fallback)
+ * - Inline chat dictation via browser SpeechRecognition (real-time two-way voice runs via liveVoiceClient on gemini-3.8-live)
  * - Live Mic Input Level Meter (micLevel 0-100) so users see their voice is being captured
  * - Dual Response Mode: "Audio + Text Reply" (default) vs "Text Only"
  * - Output Tuning: Normal Speaker Mode (default, loudspeaker with GainNode boost) vs Headphone Mode
@@ -796,8 +796,8 @@ class VoiceAgentEngine {
   }
 
   /**
-   * Capture user speech cleanly via MediaRecorder + Gemini 3.5 Transcribe
-   * with live micLevel visualizer and Web Speech Recognition live caption preview/fallback.
+   * Inline dictation for text chat using the browser's native Web SpeechRecognition API.
+   * For real-time two-way voice conversations, use liveVoiceClient (gemini-3.8-live over /api/live).
    */
   public async startListening(
     onResult: (transcript: string, isFinal: boolean) => void,
@@ -818,171 +818,6 @@ class VoiceAgentEngine {
     this.state.micError = null;
     this.state.micLevel = 0;
 
-    // Try MediaRecorder first (works reliably across Chrome, Safari, Edge, Firefox & iframes)
-    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-
-        if (sessionToken !== this.listeningSessionToken) {
-          stream.getTracks().forEach((t) => t.stop());
-          return false;
-        }
-
-        this.mediaStream = stream;
-        this.recordedChunks = [];
-
-        // Live microphone level meter + silence auto-stop detection
-        let speechDetected = false;
-        let lastSoundTime = Date.now();
-        const recordingStartedAt = Date.now();
-
-        try {
-          const AudioCtx =
-            window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          if (AudioCtx) {
-            this.micContext = new AudioCtx();
-            const micSource = this.micContext.createMediaStreamSource(stream);
-            const analyser = this.micContext.createAnalyser();
-            analyser.fftSize = 256;
-            micSource.connect(analyser);
-            const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-            this.micAnalyserInterval = window.setInterval(() => {
-              if (sessionToken !== this.listeningSessionToken || !this.state.isListening) return;
-              analyser.getByteFrequencyData(dataArray);
-              let sum = 0;
-              for (let i = 0; i < dataArray.length; i++) sum += dataArray[i];
-              const avg = sum / dataArray.length;
-              const normalized = Math.min(100, Math.round((avg / 80) * 100));
-              this.state.micLevel = normalized;
-              this.notify();
-
-              if (normalized > 12) {
-                speechDetected = true;
-                lastSoundTime = Date.now();
-              } else if (
-                speechDetected &&
-                Date.now() - recordingStartedAt > 1800 &&
-                Date.now() - lastSoundTime > 2200
-              ) {
-                // User finished speaking cleanly -> auto stop & transcribe
-                this.stopListening();
-              }
-            }, 100);
-          }
-        } catch (_) {}
-
-        const preferredTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg'];
-        const chosenMimeType =
-          typeof MediaRecorder !== 'undefined'
-            ? preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || ''
-            : '';
-
-        const recorder = chosenMimeType
-          ? new MediaRecorder(stream, { mimeType: chosenMimeType })
-          : new MediaRecorder(stream);
-        this.mediaRecorder = recorder;
-
-        recorder.ondataavailable = (ev) => {
-          if (ev.data && ev.data.size > 0) {
-            this.recordedChunks.push(ev.data);
-          }
-        };
-
-        recorder.onstop = async () => {
-          this.cleanupMicStream();
-          if (sessionToken !== this.listeningSessionToken) return;
-
-          const audioBlob = new Blob(this.recordedChunks, {
-            type: chosenMimeType || recorder.mimeType || 'audio/webm',
-          });
-          this.recordedChunks = [];
-
-          if (audioBlob.size < 400) {
-            if (this.liveRecognizedText.trim()) {
-              this.activeOnResult?.(this.liveRecognizedText.trim(), true);
-            } else {
-              this.state.micError = 'No voice detected. Please speak closer to the mic or type below.';
-              this.notify();
-            }
-            this.activeOnEnd?.();
-            return;
-          }
-
-          this.state.isTranscribing = true;
-          this.notify();
-
-          try {
-            const base64Data = await this.blobToBase64(audioBlob);
-            const res = await fetch('/api/voice/transcribe', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                audioData: base64Data,
-                mimeType: audioBlob.type || 'audio/webm',
-                language: this.state.language,
-              }),
-            });
-            const data = await res.json();
-
-            if (sessionToken !== this.listeningSessionToken) return;
-            this.state.isTranscribing = false;
-
-            const finalText = (data.success && data.text ? data.text : this.liveRecognizedText).trim();
-            if (finalText) {
-              this.state.micError = null;
-              this.notify();
-              this.activeOnResult?.(finalText, true);
-            } else {
-              this.state.micError = 'Could not understand speech clearly. Please try again or type your question.';
-              this.notify();
-              this.activeOnError?.(new Error('Empty transcription'));
-            }
-          } catch (transErr) {
-            if (sessionToken !== this.listeningSessionToken) return;
-            this.state.isTranscribing = false;
-            if (this.liveRecognizedText.trim()) {
-              this.notify();
-              this.activeOnResult?.(this.liveRecognizedText.trim(), true);
-            } else {
-              this.state.micError = 'Voice transcription failed. Please try again or type below.';
-              this.notify();
-              this.activeOnError?.(transErr);
-            }
-          } finally {
-            this.activeOnEnd?.();
-          }
-        };
-
-        recorder.start(250);
-        this.state.isListening = true;
-        this.notify();
-
-        // Also run SpeechRecognition in parallel purely for instant live captions (never blocks MediaRecorder)
-        this.startLiveCaptions();
-        return true;
-      } catch (micErr: unknown) {
-        this.cleanupMicStream();
-        const errName = (micErr as { name?: string })?.name || '';
-        if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
-          this.state.micError =
-            'Microphone permission blocked. Allow mic access in your browser site settings (lock icon) or type below.';
-          this.state.isListening = false;
-          this.notify();
-          onError?.(micErr);
-          return false;
-        }
-        console.warn('getUserMedia unavailable, trying SpeechRecognition fallback:', micErr);
-      }
-    }
-
-    // Fallback: Standalone Web SpeechRecognition
     return this.startStandaloneSpeechRecognition(sessionToken, onResult, onEnd, onError);
   }
 
