@@ -36,8 +36,10 @@ const TEXT_REASONING_MODEL = 'gemini-4-hydrogen';
 const LIVE_VOICE_MODEL = 'gemini-3.8-live';
 const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 
-// Initialize Gemini Clients if API key is present
+// Initialize Gemini Clients strictly from server-side environment variables.
+// Voice endpoints (Live + TTS) prioritize GEMINI_VOICE_API_KEY when set.
 const apiKey = process.env.GEMINI_API_KEY;
+const voiceApiKey = process.env.GEMINI_VOICE_API_KEY || apiKey;
 let ai: GoogleGenAI | null = null;
 let ttsAi: GoogleGenAI | null = null;
 let liveAi: GoogleGenAI | null = null;
@@ -51,9 +53,15 @@ if (apiKey) {
         },
       },
     });
+  } catch (err) {
+    console.error('Failed to initialize text GoogleGenAI client:', err);
+  }
+}
+if (voiceApiKey) {
+  try {
     // speechMetadata and speechConfig require apiVersion: 'v1beta'
     ttsAi = new GoogleGenAI({
-      apiKey,
+      apiKey: voiceApiKey,
       apiVersion: 'v1beta',
       httpOptions: {
         headers: {
@@ -63,7 +71,7 @@ if (apiKey) {
     });
     // Live API (BidiGenerateContent) requires a dedicated module-scope v1beta client
     liveAi = new GoogleGenAI({
-      apiKey,
+      apiKey: voiceApiKey,
       apiVersion: 'v1beta',
       httpOptions: {
         headers: {
@@ -72,7 +80,7 @@ if (apiKey) {
       },
     });
   } catch (err) {
-    console.error('Failed to initialize GoogleGenAI client:', err);
+    console.error('Failed to initialize voice GoogleGenAI clients:', err);
   }
 }
 
@@ -145,6 +153,8 @@ app.get('/api/health', (_req: Request, res: Response) => {
     status: 'ok',
     service: 'PlantMitra P&M Engineering + Gemini Live Voice Engine',
     geminiConfigured: Boolean(ai && liveAi && ttsAi),
+    voiceKeyConfigured: Boolean(ttsAi && liveAi),
+    usingDedicatedVoiceKey: Boolean(process.env.GEMINI_VOICE_API_KEY),
     textModel: TEXT_REASONING_MODEL,
     liveModel: LIVE_VOICE_MODEL,
     ttsModel: TTS_MODEL,
