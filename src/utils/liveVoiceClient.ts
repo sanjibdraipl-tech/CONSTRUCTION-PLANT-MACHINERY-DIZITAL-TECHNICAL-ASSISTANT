@@ -28,6 +28,9 @@ export type LiveDisplayStatus =
 export type MicPermissionState = 'unknown' | 'prompt' | 'granted' | 'denied' | 'unsupported';
 export type PipelineStepState = 'idle' | 'pending' | 'ok' | 'warn' | 'error';
 export type SessionResumptionStatus = 'none' | 'active' | 'resuming' | 'resumed' | 'failed';
+export type LiveAuthStatus = 'idle' | 'verifying' | 'valid' | 'expired' | 'missing_backend' | 'failed';
+export type AudioInputEngine = 'AudioWorklet' | 'ScriptProcessor' | 'none';
+export type AudioOutputStatus = 'idle' | 'running' | 'suspended' | 'interrupted' | 'fallback_wav';
 
 export interface LivePipelineStatus {
   mic: PipelineStepState;
@@ -62,9 +65,19 @@ export interface LiveVoiceState {
   reconnectAttempt: number;
   maxReconnectAttempts: number;
   resumptionStatus: SessionResumptionStatus;
+  hasSessionHandle: boolean;
   wsReadyState: string;
+  wsTarget: string;
+  authStatus: LiveAuthStatus;
+  setupComplete: boolean;
+  audioInputEngine: AudioInputEngine;
+  audioOutputStatus: AudioOutputStatus;
+  internetStatus: 'online' | 'offline';
+  networkType: string;
+  deviceLabel: string;
   lastCloseCode: number | null;
   lastCloseReason: string | null;
+  lastGoAwayTimeLeft: string | null;
   pipeline: LivePipelineStatus;
 }
 
@@ -74,9 +87,11 @@ export interface LiveVoiceCallbacks {
   onModelTurnFinalized?: (text: string, wavBase64?: string) => void;
 }
 
-const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 7000, 12000];
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
 const HEARTBEAT_INTERVAL_MS = 20000;
 const HANDSHAKE_TIMEOUT_MS = 20000;
+const AUTH_TIMEOUT_MS = 6000;
+const WS_MAX_BUFFERED_BYTES = 256 * 1024;
 const SILENT_WAV_DATA_URI =
   'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 
@@ -115,6 +130,71 @@ function isEmbeddedWebView(): boolean {
   return /FBAN|FBAV|Instagram|Line\/|Twitter|WhatsApp|Snapchat|; wv\)/i.test(ua);
 }
 
+function detectDeviceBrowserLabel(): string {
+  if (typeof navigator === 'undefined') return 'Unknown';
+  const ua = navigator.userAgent || '';
+  const os = /Android/i.test(ua)
+    ? /Redmi|MIUI|Xiaomi/i.test(ua)
+      ? 'Android (Redmi/MIUI)'
+      : 'Android'
+    : /iPhone|iPad|iPod/i.test(ua)
+    ? 'iOS'
+    : /Windows/i.test(ua)
+    ? 'Windows'
+    : /Mac OS X/i.test(ua)
+    ? 'macOS'
+    : /Linux/i.test(ua)
+    ? 'Linux'
+    : 'Unknown OS';
+  const browser = isEmbeddedWebView()
+    ? 'In-App WebView'
+    : /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua) && !/OPR\//i.test(ua)
+    ? 'Chrome'
+    : /Firefox\//i.test(ua)
+    ? 'Firefox'
+    : /Safari\//i.test(ua)
+    ? 'Safari'
+    : 'Browser';
+  return `${os} • ${browser}${isMobileBrowser() ? ' (Mobile)' : ' (Desktop)'}`;
+}
+
+function getNetworkEffectiveType(): string {
+  if (typeof navigator === 'undefined') return 'unknown';
+  const conn = (navigator as unknown as { connection?: { effectiveType?: string; type?: string } }).connection;
+  return conn?.effectiveType || conn?.type || (navigator.onLine ? 'connected' : 'offline');
+}
+
+function resolveBackendEndpoints(): { apiBase: string; wsBase: string; wsTargetLabel: string } {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
+  const configuredApi = (env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const configuredWs = (env.VITE_LIVE_WS_URL || '').trim().replace(/\/+$/, '');
+
+  if (typeof window === 'undefined') {
+    return { apiBase: configuredApi, wsBase: configuredWs, wsTargetLabel: configuredWs || '/api/live' };
+  }
+
+  const defaultProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const apiBase = configuredApi || '';
+
+  let wsBase = configuredWs;
+  if (!wsBase) {
+    if (configuredApi) {
+      try {
+        const u = new URL(configuredApi);
+        wsBase = `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}/api/live`;
+      } catch {
+        wsBase = `${defaultProto}//${window.location.host}/api/live`;
+      }
+    } else {
+      wsBase = `${defaultProto}//${window.location.host}/api/live`;
+    }
+  }
+
+  return { apiBase, wsBase, wsTargetLabel: wsBase };
+}
+
 class GeminiLiveVoiceClient {
   private ws: WebSocket | null = null;
 
@@ -146,6 +226,8 @@ class GeminiLiveVoiceClient {
   private isConnecting = false;
   private pendingMicPromise: Promise<MediaStream> | null = null;
   private latestSessionHandle: string | null = null;
+  private authTicket: string | null = null;
+  private authTicketExpiresAt = 0;
   private lastPongAt = 0;
   private stalePingTimer: number | null = null;
   private manualDisconnect = false;
@@ -158,6 +240,7 @@ class GeminiLiveVoiceClient {
   private permissionChecked = false;
   private lifecycleListenersAttached = false;
   private lastMicEmitAt = 0;
+  private usedFallbackWavThisTurn = false;
 
   private state: LiveVoiceState = {
     status: 'disconnected',
@@ -177,9 +260,19 @@ class GeminiLiveVoiceClient {
     reconnectAttempt: 0,
     maxReconnectAttempts: RECONNECT_DELAYS_MS.length,
     resumptionStatus: 'none',
+    hasSessionHandle: false,
     wsReadyState: 'CLOSED',
+    wsTarget: resolveBackendEndpoints().wsTargetLabel,
+    authStatus: 'idle',
+    setupComplete: false,
+    audioInputEngine: 'none',
+    audioOutputStatus: 'idle',
+    internetStatus: typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online',
+    networkType: getNetworkEffectiveType(),
+    deviceLabel: detectDeviceBrowserLabel(),
     lastCloseCode: null,
     lastCloseReason: null,
+    lastGoAwayTimeLeft: null,
     pipeline: {
       mic: 'idle',
       ws: 'idle',
@@ -399,7 +492,97 @@ class GeminiLiveVoiceClient {
   private emitState() {
     this.state.displayStatus = this.computeDisplayStatus();
     this.state.wsReadyState = this.formatWsReadyState(this.ws);
+    this.state.hasSessionHandle = Boolean(this.latestSessionHandle);
+    this.state.setupComplete = this.isSessionReady;
+    this.state.internetStatus = typeof navigator !== 'undefined' && navigator.onLine === false ? 'offline' : 'online';
+    this.state.networkType = getNetworkEffectiveType();
+    if (this.usedFallbackWavThisTurn && this.state.isModelSpeaking) {
+      this.state.audioOutputStatus = 'fallback_wav';
+    } else if (this.audioCtx) {
+      const s = this.audioCtx.state as string;
+      this.state.audioOutputStatus =
+        s === 'running' ? 'running' : s === 'interrupted' ? 'interrupted' : s === 'suspended' ? 'suspended' : 'idle';
+    } else {
+      this.state.audioOutputStatus = 'idle';
+    }
     this.callbacks.onStateChange?.(this.getState());
+  }
+
+  /**
+   * Pre-flight check against /api/live/auth to:
+   * 1. Immediately detect static-only hosting (e.g., Netlify without a Node WebSocket server).
+   * 2. Verify backend Gemini credentials are configured without exposing any API key.
+   * 3. Fetch/refresh a short-lived HMAC session ticket held only in JS memory.
+   */
+  private async verifyAuthAndBackend(forceRefresh = false): Promise<{ ok: boolean; fatal?: boolean; error?: string }> {
+    const now = Date.now();
+    if (!forceRefresh && this.authTicket && this.authTicketExpiresAt - now > 30_000) {
+      this.state.authStatus = 'valid';
+      return { ok: true };
+    }
+
+    const { apiBase } = resolveBackendEndpoints();
+    const authUrl = `${apiBase}/api/live/auth`;
+    this.state.authStatus = 'verifying';
+    this.emitState();
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), AUTH_TIMEOUT_MS);
+
+    try {
+      const res = await fetch(authUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      const contentType = res.headers.get('content-type') || '';
+
+      // Classic Netlify / static-host symptom: SPA fallback returns index.html (text/html) or 404/405 for /api/*
+      if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+        this.authTicket = null;
+        this.authTicketExpiresAt = 0;
+        this.state.authStatus = 'missing_backend';
+        const isNetlify = typeof window !== 'undefined' && /netlify\.app$/i.test(window.location.hostname);
+        const msg = isNetlify
+          ? 'Voice WebSocket backend (/api/live) is not hosted on this Netlify static site. Open the full-stack app URL or set VITE_API_BASE_URL to your Node backend server.'
+          : `Voice backend endpoint (/api/live/auth) unavailable on ${window.location.host} (HTTP ${res.status}, ${contentType || 'non-JSON'}). This host cannot serve WebSocket voice.`;
+        return { ok: false, fatal: true, error: msg };
+      }
+
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data?.authConfigured) {
+        this.authTicket = null;
+        this.authTicketExpiresAt = 0;
+        this.state.authStatus = 'failed';
+        return {
+          ok: false,
+          fatal: res.status === 503,
+          error: data?.error || `Voice authentication check failed (HTTP ${res.status}).`,
+        };
+      }
+
+      this.authTicket = typeof data.ticket === 'string' ? data.ticket : null;
+      this.authTicketExpiresAt = typeof data.expiresAt === 'number' ? data.expiresAt : Date.now() + 240_000;
+      this.state.authStatus = 'valid';
+      return { ok: true };
+    } catch (err: any) {
+      this.state.authStatus = 'failed';
+      if (err?.name === 'AbortError') {
+        return {
+          ok: false,
+          fatal: false,
+          error: 'Backend auth check timed out. Check your connection and retry.',
+        };
+      }
+      return {
+        ok: false,
+        fatal: false,
+        error: `Could not reach voice backend (${err?.message || 'network error'}).`,
+      };
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
   }
 
   private clearTimers() {
@@ -686,7 +869,19 @@ class GeminiLiveVoiceClient {
         this.state.speakerBlocked = true;
       }
 
-      // 2. Acquire & attach microphone stream onto the SAME AudioContext
+      // 2. Pre-flight backend & auth ticket verification (detects Netlify static-only deploys immediately)
+      const authCheck = await this.verifyAuthAndBackend(false);
+      if (gen !== this.connectionGeneration || this.manualDisconnect) return false;
+      if (!authCheck.ok) {
+        this.fatalErrorReceived = Boolean(authCheck.fatal);
+        this.setPipeline({ ws: 'error', ai: 'idle' });
+        this.state.status = 'error';
+        this.state.error = authCheck.error || 'Voice backend authentication failed.';
+        this.emitState();
+        return false;
+      }
+
+      // 3. Acquire & attach microphone stream onto the SAME AudioContext
       if (options.withMic !== false) {
         const stream = await this.ensureMicStream();
         if (gen !== this.connectionGeneration || this.manualDisconnect) {
@@ -698,7 +893,7 @@ class GeminiLiveVoiceClient {
         this.emitState();
       }
 
-      // 3. Open secure WebSocket (/api/live -> gemini-3.8-live)
+      // 4. Open secure WebSocket (/api/live -> gemini-3.8-live)
       return await this.openWebSocket(options, gen);
     } catch (err: any) {
       if (gen !== this.connectionGeneration) return false;
@@ -725,13 +920,18 @@ class GeminiLiveVoiceClient {
     this.setPipeline({ ws: 'pending', ai: 'idle' });
     this.emitState();
 
-    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const { wsBase, wsTargetLabel } = resolveBackendEndpoints();
     const params = new URLSearchParams({
       voice: options.voiceName || 'Fenrir',
       outputMode: options.outputMode || 'speaker',
       language: options.language || 'auto',
     });
-    const wsUrl = `${wsProtocol}//${window.location.host}/api/live?${params.toString()}`;
+    if (this.authTicket) {
+      params.set('ticket', this.authTicket);
+    }
+    const wsUrl = `${wsBase}?${params.toString()}`;
+    const safeWsLogUrl = `${wsTargetLabel}?voice=${encodeURIComponent(options.voiceName || 'Fenrir')}&language=${encodeURIComponent(options.language || 'auto')}`;
+    this.state.wsTarget = wsTargetLabel;
 
     let ws: WebSocket;
     try {
@@ -739,7 +939,7 @@ class GeminiLiveVoiceClient {
     } catch (err: any) {
       this.setPipeline({ ws: 'error' });
       this.state.status = 'error';
-      this.state.error = `Could not open secure WebSocket (${wsProtocol}//). Check your connection and reload.`;
+      this.state.error = `Could not open secure WebSocket (${wsTargetLabel}). Check your connection and reload.`;
       this.emitState();
       return Promise.resolve(false);
     }
@@ -777,7 +977,7 @@ class GeminiLiveVoiceClient {
           settle(false);
           return;
         }
-        console.log('[PlantMitra Live] WebSocket Connected:', wsUrl, '| readyState:', this.formatWsReadyState(ws));
+        console.log('[PlantMitra Live] WebSocket Connected:', safeWsLogUrl, '| readyState:', this.formatWsReadyState(ws));
         this.setPipeline({ ws: 'ok', ai: 'pending' });
         if (this.latestSessionHandle) {
           this.state.resumptionStatus = 'resuming';
@@ -865,6 +1065,8 @@ class GeminiLiveVoiceClient {
 
           if (msg.type === 'go_away') {
             this.goAwayPending = true;
+            this.state.lastGoAwayTimeLeft = typeof msg.timeLeft === 'string' ? msg.timeLeft : 'imminent';
+            this.emitState();
             if (!this.state.isModelSpeaking) {
               this.scheduleReconnect(gen, 200, 'Refreshing live voice session...');
             }
@@ -992,10 +1194,18 @@ class GeminiLiveVoiceClient {
         this.state.lastCloseReason = event.reason || null;
 
         const isCleanClose = event.code === 1000 && event.wasClean && !this.goAwayPending;
+        const isTicketExpired = event.code === 4401;
         const isFatalCloseCode = event.code === 1007 || event.code === 1008 || event.code === 1003;
+        if (isTicketExpired) {
+          this.authTicket = null;
+          this.authTicketExpiresAt = 0;
+          this.state.authStatus = 'expired';
+        }
         const closeDetail =
           event.code === 1006
             ? 'Network interrupted or secure socket dropped (1006).'
+            : isTicketExpired
+            ? 'Voice session ticket expired — refreshing automatically (4401).'
             : event.code === 1008
             ? 'Server rejected connection (1008 — check API key or origin).'
             : event.code === 4000
@@ -1057,6 +1267,16 @@ class GeminiLiveVoiceClient {
       if (gen !== this.connectionGeneration || this.manualDisconnect || !this.lastOptions) return;
       try {
         this.ensureSharedAudioContext();
+        const authCheck = await this.verifyAuthAndBackend(this.state.authStatus === 'expired');
+        if (gen !== this.connectionGeneration || this.manualDisconnect || !this.lastOptions) return;
+        if (!authCheck.ok) {
+          this.fatalErrorReceived = Boolean(authCheck.fatal);
+          this.setPipeline({ ws: 'error', ai: 'idle' });
+          this.state.status = 'error';
+          this.state.error = authCheck.error || 'Voice backend authentication failed.';
+          this.emitState();
+          return;
+        }
         if (this.lastOptions.withMic !== false) {
           const stream = await this.ensureMicStream();
           await this.ensureMicProcessor(stream);
@@ -1094,6 +1314,11 @@ class GeminiLiveVoiceClient {
     if (rms > 0.014) {
       this.lastUserSpeechAt = now;
       this.firstAudioRecorded = false;
+    }
+
+    // Mobile uplink backpressure guard: prevent choking slow 4G/hotspot WebSockets (code 1006)
+    if (this.ws.bufferedAmount > WS_MAX_BUFFERED_BYTES) {
+      return;
     }
 
     const pcm16k = this.downsampleTo16kInt16(inputData, actualSampleRate);
@@ -1148,9 +1373,16 @@ class GeminiLiveVoiceClient {
         source.connect(node);
         node.connect(silentGain);
         this.workletNode = node;
+        this.state.audioInputEngine = 'AudioWorklet';
         this.state.isMicActive = true;
         return;
       } catch (workletErr) {
+        if (this.workletBlobUrl) {
+          try {
+            URL.revokeObjectURL(this.workletBlobUrl);
+          } catch (_) {}
+          this.workletBlobUrl = null;
+        }
         console.warn('[GeminiLiveVoiceClient] AudioWorklet unavailable, falling back to ScriptProcessor:', workletErr);
       }
     }
@@ -1163,6 +1395,7 @@ class GeminiLiveVoiceClient {
     source.connect(processor);
     processor.connect(silentGain);
     this.scriptProcessor = processor;
+    this.state.audioInputEngine = 'ScriptProcessor';
     this.state.isMicActive = true;
   }
 
@@ -1333,12 +1566,14 @@ class GeminiLiveVoiceClient {
       audio.muted = false;
       audio.src = url;
       audio.onplay = () => {
+        this.usedFallbackWavThisTurn = true;
         this.state.isModelSpeaking = true;
         this.state.speakerBlocked = false;
         this.setPipeline({ speaker: 'ok' });
         this.emitState();
       };
       audio.onended = () => {
+        this.usedFallbackWavThisTurn = false;
         this.state.isModelSpeaking = false;
         this.emitState();
       };
@@ -1511,6 +1746,9 @@ class GeminiLiveVoiceClient {
     }
     this.state.isMicActive = false;
     this.state.micLevel = 0;
+    if (stopTracks) {
+      this.state.audioInputEngine = 'none';
+    }
   }
 
   public disconnect() {
@@ -1519,6 +1757,7 @@ class GeminiLiveVoiceClient {
     this.manualDisconnect = true;
     this.goAwayPending = false;
     this.latestSessionHandle = null;
+    this.usedFallbackWavThisTurn = false;
     this.clearTimers();
     this.clearPlaybackQueue();
     this.cleanupMic(true);
@@ -1531,6 +1770,7 @@ class GeminiLiveVoiceClient {
     this.state.speakerBlocked = false;
     this.state.reconnectAttempt = 0;
     this.state.resumptionStatus = 'none';
+    this.state.lastGoAwayTimeLeft = null;
     this.state.liveUserTranscript = '';
     this.state.liveModelTranscript = '';
     this.setPipeline({ mic: 'idle', ws: 'idle', ai: 'idle', speaker: 'idle' });

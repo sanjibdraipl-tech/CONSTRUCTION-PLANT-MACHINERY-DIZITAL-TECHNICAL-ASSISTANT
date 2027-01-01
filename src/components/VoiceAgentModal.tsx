@@ -759,19 +759,128 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
               </button>
             </div>
 
-            {/* Compact Voice & Socket Diagnostics (inside Settings drawer only) */}
-            <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[10px] font-mono text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span>Status: <strong className="text-slate-200">{liveState.displayStatus}</strong></span>
-              <span>WS: <strong className="text-slate-200">{liveState.wsReadyState}</strong></span>
-              <span>Resumption: <strong className="text-slate-200">{liveState.resumptionStatus}</strong></span>
-              {liveState.lastCloseCode !== null && (
-                <span>
-                  Last Close: <strong className="text-amber-300">{liveState.lastCloseCode}</strong>
-                  {liveState.lastCloseReason ? ` (${liveState.lastCloseReason})` : ''}
-                </span>
-              )}
-              {liveState.audioError && (
-                <span className="text-red-300">Audio: {liveState.audioError}</span>
+            {/* Mobile Diagnostic Panel (never displays API secrets or authentication tokens) */}
+            <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3 space-y-2">
+              <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-amber-400">
+                <span>Mobile Voice Diagnostics</span>
+                <span className="font-mono text-slate-500">No secrets or tokens shown</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-x-4 gap-y-1.5 text-[10px] font-mono text-slate-400">
+                <div className="truncate">
+                  Device: <strong className="text-slate-200">{liveState.deviceLabel}</strong>
+                </div>
+                <div>
+                  Mic Permission:{' '}
+                  <strong
+                    className={
+                      liveState.micPermission === 'granted'
+                        ? 'text-emerald-300'
+                        : liveState.micPermission === 'denied' || liveState.micPermission === 'unsupported'
+                        ? 'text-red-300'
+                        : 'text-amber-300'
+                    }
+                  >
+                    {liveState.micPermission}
+                  </strong>
+                </div>
+                <div>
+                  Internet:{' '}
+                  <strong className={liveState.internetStatus === 'online' ? 'text-emerald-300' : 'text-red-300'}>
+                    {liveState.internetStatus} ({liveState.networkType})
+                  </strong>
+                </div>
+                <div className="truncate" title={liveState.wsTarget}>
+                  WebSocket:{' '}
+                  <strong
+                    className={
+                      liveState.wsReadyState === 'OPEN'
+                        ? 'text-emerald-300'
+                        : liveState.wsReadyState === 'CONNECTING'
+                        ? 'text-amber-300'
+                        : 'text-slate-200'
+                    }
+                  >
+                    {liveState.wsReadyState}
+                  </strong>{' '}
+                  <span className="text-slate-500">({liveState.wsTarget})</span>
+                </div>
+                <div>
+                  Auth Status:{' '}
+                  <strong
+                    className={
+                      liveState.authStatus === 'valid'
+                        ? 'text-emerald-300'
+                        : liveState.authStatus === 'missing_backend' || liveState.authStatus === 'failed'
+                        ? 'text-red-300'
+                        : 'text-amber-300'
+                    }
+                  >
+                    {liveState.authStatus}
+                  </strong>
+                </div>
+                <div>
+                  setupComplete:{' '}
+                  <strong className={liveState.setupComplete ? 'text-emerald-300' : 'text-slate-300'}>
+                    {liveState.setupComplete ? 'Yes' : 'No'}
+                  </strong>
+                </div>
+                <div>
+                  Audio Input:{' '}
+                  <strong className={liveState.isMicActive ? 'text-emerald-300' : 'text-slate-300'}>
+                    {liveState.isMicActive
+                      ? liveState.isMuted
+                        ? 'Muted'
+                        : `Active • 16kHz PCM16 mono`
+                      : 'Idle'}
+                  </strong>{' '}
+                  {liveState.audioInputEngine !== 'none' && (
+                    <span className="text-slate-500">({liveState.audioInputEngine})</span>
+                  )}
+                </div>
+                <div>
+                  Audio Output:{' '}
+                  <strong
+                    className={
+                      liveState.audioOutputStatus === 'running' || liveState.audioOutputStatus === 'fallback_wav'
+                        ? 'text-emerald-300'
+                        : liveState.audioOutputStatus === 'suspended' || liveState.audioOutputStatus === 'interrupted'
+                        ? 'text-amber-300'
+                        : 'text-slate-300'
+                    }
+                  >
+                    {liveState.audioOutputStatus} (24kHz PCM16)
+                  </strong>
+                </div>
+                <div>
+                  Reconnect Attempts:{' '}
+                  <strong className="text-slate-200">
+                    {liveState.reconnectAttempt}/{liveState.maxReconnectAttempts}
+                  </strong>
+                </div>
+                <div>
+                  Resumption:{' '}
+                  <strong className="text-slate-200">
+                    {liveState.resumptionStatus}
+                    {liveState.hasSessionHandle ? ' (handle saved)' : ''}
+                  </strong>
+                </div>
+                <div>
+                  WS Close Code:{' '}
+                  <strong className={liveState.lastCloseCode && liveState.lastCloseCode !== 1000 ? 'text-amber-300' : 'text-slate-200'}>
+                    {liveState.lastCloseCode !== null ? liveState.lastCloseCode : '—'}
+                    {liveState.lastCloseReason ? ` (${liveState.lastCloseReason})` : ''}
+                  </strong>
+                </div>
+                <div>
+                  GoAway:{' '}
+                  <strong className="text-slate-200">{liveState.lastGoAwayTimeLeft || '—'}</strong>
+                </div>
+              </div>
+              {(liveState.error || liveState.audioError) && (
+                <div className="pt-1.5 border-t border-slate-800/80 text-[10px] font-mono text-red-300 space-y-0.5 break-words">
+                  {liveState.error && <div>Last Connection Error: {liveState.error}</div>}
+                  {liveState.audioError && <div>Last Audio Error: {liveState.audioError}</div>}
+                </div>
               )}
             </div>
           </div>
@@ -959,7 +1068,14 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 <div className="mt-2.5 inline-flex flex-wrap items-center justify-center gap-2 rounded-xl border border-red-500/40 bg-red-950/70 px-3 py-1.5 text-xs text-red-200">
                   <AlertCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />
                   <span>{liveState.error || voiceState.audioError}</span>
-                  {liveState.status === 'error' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSettings(true)}
+                    className="rounded-lg border border-red-500/40 bg-red-900/50 px-2 py-0.5 text-[11px] font-bold text-red-100 hover:bg-red-800/70 cursor-pointer"
+                  >
+                    Diagnostics
+                  </button>
+                  {liveState.status === 'error' && liveState.authStatus !== 'missing_backend' && (
                     <button
                       type="button"
                       onClick={() => liveVoiceClient.reconnectNow()}

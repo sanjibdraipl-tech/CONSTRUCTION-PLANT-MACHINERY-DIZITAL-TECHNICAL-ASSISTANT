@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import crypto from 'crypto';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -147,8 +148,67 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   ]);
 }
 
+// Ephemeral HMAC-signed session ticket (short-lived, never exposes permanent Gemini API keys).
+const LIVE_TICKET_TTL_MS = 5 * 60 * 1000;
+const LIVE_SESSION_SECRET =
+  process.env.LIVE_SESSION_SECRET && process.env.LIVE_SESSION_SECRET.trim().length >= 16
+    ? process.env.LIVE_SESSION_SECRET.trim()
+    : crypto.randomBytes(32).toString('hex');
+
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+function applyAllowlistedCors(req: Request, res: Response): void {
+  const origin = req.headers.origin;
+  if (!origin || ALLOWED_ORIGINS.length === 0) return;
+  if (ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  }
+}
+
+function issueLiveSessionTicket(): { ticket: string; expiresAt: number; ttlMs: number } {
+  const expiresAt = Date.now() + LIVE_TICKET_TTL_MS;
+  const payload = Buffer.from(
+    JSON.stringify({ exp: expiresAt, nonce: crypto.randomBytes(12).toString('hex') })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', LIVE_SESSION_SECRET).update(payload).digest('base64url');
+  return { ticket: `${payload}.${sig}`, expiresAt, ttlMs: LIVE_TICKET_TTL_MS };
+}
+
+function verifyLiveSessionTicket(ticket: string): { valid: boolean; reason?: string } {
+  const parts = ticket.split('.');
+  if (parts.length !== 2) return { valid: false, reason: 'Malformed session ticket' };
+  const [payload, providedSig] = parts;
+  if (!payload || !providedSig) return { valid: false, reason: 'Incomplete session ticket' };
+  const expectedSig = crypto.createHmac('sha256', LIVE_SESSION_SECRET).update(payload).digest('base64url');
+  const providedBuf = Buffer.from(providedSig);
+  const expectedBuf = Buffer.from(expectedSig);
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return { valid: false, reason: 'Invalid session ticket signature' };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (typeof parsed.exp !== 'number' || Date.now() > parsed.exp) {
+      return { valid: false, reason: 'Session ticket expired' };
+    }
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: 'Corrupt session ticket payload' };
+  }
+}
+
 // Health check endpoint
-app.get('/api/health', (_req: Request, res: Response) => {
+app.options('/api/health', (req: Request, res: Response) => {
+  applyAllowlistedCors(req, res);
+  res.sendStatus(204);
+});
+app.get('/api/health', (req: Request, res: Response) => {
+  applyAllowlistedCors(req, res);
   res.json({
     status: 'ok',
     service: 'PlantMitra P&M Engineering + Gemini Live Voice Engine',
@@ -159,8 +219,40 @@ app.get('/api/health', (_req: Request, res: Response) => {
     liveModel: LIVE_VOICE_MODEL,
     ttsModel: TTS_MODEL,
     liveApiVersion: 'v1beta',
+    liveWebSocketPath: '/api/live',
+    sessionResumptionSupported: true,
     supportedLanguages: ['auto', 'bn-IN', 'hi-IN', 'en-IN'],
     timestamp: new Date().toISOString(),
+  });
+});
+
+// Pre-flight authentication & short-lived session ticket endpoint for Gemini Live clients.
+// Verifies backend availability and credential readiness without ever exposing permanent API keys.
+app.options('/api/live/auth', (req: Request, res: Response) => {
+  applyAllowlistedCors(req, res);
+  res.sendStatus(204);
+});
+app.post('/api/live/auth', (req: Request, res: Response) => {
+  applyAllowlistedCors(req, res);
+  if (!liveAi) {
+    return res.status(503).json({
+      ok: false,
+      authConfigured: false,
+      error: 'Gemini Live API key is not configured on the backend server.',
+      model: LIVE_VOICE_MODEL,
+      apiVersion: 'v1beta',
+    });
+  }
+  const { ticket, expiresAt, ttlMs } = issueLiveSessionTicket();
+  return res.json({
+    ok: true,
+    authConfigured: true,
+    ticket,
+    expiresAt,
+    ttlMs,
+    model: LIVE_VOICE_MODEL,
+    apiVersion: 'v1beta',
+    liveWebSocketPath: '/api/live',
   });
 });
 
@@ -1125,6 +1217,22 @@ async function startServer() {
     const initialVoice = reqUrl.searchParams.get('voice') || 'Fenrir';
     const initialOutputMode = reqUrl.searchParams.get('outputMode') || 'speaker';
     const initialLanguage = reqUrl.searchParams.get('language') || 'auto';
+    const ticketParam = reqUrl.searchParams.get('ticket');
+
+    if (ticketParam) {
+      const check = verifyLiveSessionTicket(ticketParam);
+      if (!check.valid) {
+        console.warn('[PlantMitra Live] Session ticket rejected:', check.reason);
+        sendJson({
+          type: 'error',
+          code: 'AUTH_TICKET_EXPIRED',
+          fatal: false,
+          message: check.reason || 'Live session ticket expired. Refreshing...',
+        });
+        clientWs.close(4401, (check.reason || 'Session ticket invalid').slice(0, 100));
+        return;
+      }
+    }
 
     type LiveSession = Awaited<ReturnType<typeof liveAi.live.connect>>;
     let session: LiveSession | null = null;
@@ -1133,8 +1241,12 @@ async function startServer() {
     let isClosed = false;
     let missedPongs = 0;
 
+    clientWs.on('error', (err) => {
+      console.warn('[PlantMitra Live] Client WebSocket error:', err?.message || err);
+    });
+
     // Immediately confirm Stage 2 (secure WebSocket) is connected for mobile clients
-    sendJson({ type: 'ws_connected', model: LIVE_VOICE_MODEL });
+    sendJson({ type: 'ws_connected', model: LIVE_VOICE_MODEL, authVerified: Boolean(ticketParam) });
 
     const pendingInputs: Array<
       { kind: 'audio'; data: string } | { kind: 'audioStreamEnd' } | { kind: 'text'; text: string }
@@ -1374,12 +1486,14 @@ async function startServer() {
         });
     };
 
-    // Fallback auto-connect if client opens socket without an explicit setup payload
+    // Fallback auto-connect only if client opens socket without sending an explicit setup payload.
+    // Use 5000ms so slow mobile RTTs never beat the client's setup message (which carries resumeHandle).
     const autoConnectTimer = setTimeout(() => {
       if (!sessionPromise && !isClosed) {
+        console.warn('[PlantMitra Live] No setup frame within 5s; opening default session.');
         connectLiveSession(initialVoice, initialOutputMode, undefined, initialLanguage);
       }
-    }, 350);
+    }, 5000);
 
     clientWs.on('message', (raw) => {
       try {
