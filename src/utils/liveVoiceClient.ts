@@ -1,13 +1,15 @@
 /**
  * PLANTMITRA - Gemini Live Real-Time Two-Way Audio Client (`gemini-3.8-live`)
- * - Bidirectional raw PCM streaming over WebSocket (/api/live -> v1beta BidiGenerateContent)
- * - Mic Input: 16kHz mono 16-bit PCM little-endian (echoCancellation, noiseSuppression, autoGainControl, hardware resampling)
- * - Speaker Output: 24kHz mono 16-bit PCM gaplessly scheduled via AudioContext + DynamicsCompressor + GainNode boost
- * - Explicit microphone permission detection & recovery messaging
- * - Autoplay-safe synchronous AudioContext unlock on connect gesture + auto-resume on arrival
- * - Instant barge-in interruption, live input/output transcriptions, mute with audioStreamEnd signal
- * - Automatic exponential-backoff reconnection (preserving granted MediaStream) + goAway rollover + 20s heartbeat
- * - Per-turn WAV recording for instant Replay inside the transcript
+ * Mobile-hardened across all 4 stages:
+ *   1. Mobile browser: single native-rate AudioContext (unlocked synchronously on tap),
+ *      AudioWorklet PCM capture (with ScriptProcessorNode fallback), anti-aliased 16kHz downsampling,
+ *      flexible getUserMedia constraints with { audio: true } fallback, and in-app WebView warning.
+ *   2. WebSocket (WSS): explicit ws_connected ack, 20s mobile handshake timeout,
+ *      automatic reconnect on mobile network flickers ('online' + 'visibilitychange').
+ *   3. Gemini Live AI: server-verified gemini-3.8-live (v1beta), live transcripts, barge-in, goAway rollover.
+ *   4. Mobile speaker: handles both 'suspended' and 'interrupted' AudioContext states,
+ *      50ms mobile jitter buffer, DynamicsCompressor + GainNode boost, and automatic
+ *      HTMLAudioElement WAV fallback / one-tap "Enable Speaker" recovery when autoplay is blocked.
  */
 
 import { AudioOutputMode, VoiceLanguage } from './voiceAgent';
@@ -17,6 +19,14 @@ export const LIVE_VOICE_MODEL = 'gemini-3.8-live';
 
 export type LiveConnectionStatus = 'disconnected' | 'connecting' | 'reconnecting' | 'connected' | 'error';
 export type MicPermissionState = 'unknown' | 'prompt' | 'granted' | 'denied' | 'unsupported';
+export type PipelineStepState = 'idle' | 'pending' | 'ok' | 'warn' | 'error';
+
+export interface LivePipelineStatus {
+  mic: PipelineStepState;
+  ws: PipelineStepState;
+  ai: PipelineStepState;
+  speaker: PipelineStepState;
+}
 
 export interface LiveConnectOptions {
   voiceName: string;
@@ -32,6 +42,7 @@ export interface LiveVoiceState {
   isMicActive: boolean;
   isMuted: boolean;
   isModelSpeaking: boolean;
+  speakerBlocked: boolean;
   micLevel: number; // 0-100 live RMS input volume
   liveUserTranscript: string;
   liveModelTranscript: string;
@@ -40,6 +51,7 @@ export interface LiveVoiceState {
   latencyMs: number | null;
   reconnectAttempt: number;
   maxReconnectAttempts: number;
+  pipeline: LivePipelineStatus;
 }
 
 export interface LiveVoiceCallbacks {
@@ -48,22 +60,69 @@ export interface LiveVoiceCallbacks {
   onModelTurnFinalized?: (text: string, wavBase64?: string) => void;
 }
 
-const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 12000];
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 7000, 12000];
 const HEARTBEAT_INTERVAL_MS = 20000;
+const HANDSHAKE_TIMEOUT_MS = 20000;
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+const WORKLET_PROCESSOR_CODE = `
+class PcmCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._buffer = [];
+    this._targetSize = 2048;
+  }
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || !input[0]) return true;
+    const ch = input[0];
+    for (let i = 0; i < ch.length; i++) {
+      this._buffer.push(ch[i]);
+    }
+    while (this._buffer.length >= this._targetSize) {
+      const slice = new Float32Array(this._buffer.splice(0, this._targetSize));
+      this.port.postMessage(slice, [slice.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-capture-processor', PcmCaptureProcessor);
+`;
+
+function isMobileBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobile|Redmi|MIUI/i.test(navigator.userAgent || '');
+}
+
+function isEmbeddedWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /FBAN|FBAV|Instagram|Line\/|Twitter|WhatsApp|Snapchat|; wv\)/i.test(ua);
+}
 
 class GeminiLiveVoiceClient {
   private ws: WebSocket | null = null;
-  private inputCtx: AudioContext | null = null;
-  private outputCtx: AudioContext | null = null;
+
+  // Single shared AudioContext avoids Android/iOS dual-context muting & VOICE_COMMUNICATION routing glitches
+  private audioCtx: AudioContext | null = null;
   private outputCompressor: DynamicsCompressorNode | null = null;
   private outputGain: GainNode | null = null;
+  private fallbackAudioEl: HTMLAudioElement | null = null;
+  private fallbackBlobUrl: string | null = null;
+
   private mediaStream: MediaStream | null = null;
-  private processor: ScriptProcessorNode | null = null;
+  private micSource: MediaStreamAudioSourceNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private workletBlobUrl: string | null = null;
+  private workletLoaded = false;
+  private scriptProcessor: ScriptProcessorNode | null = null;
   private micSilentGain: GainNode | null = null;
 
   private activeSources: Set<AudioBufferSourceNode> = new Set();
   private nextStartTime = 0;
   private currentTurnPcmChunks: Int16Array[] = [];
+  private heardAnyWebAudioThisTurn = false;
   private lastUserSpeechAt = 0;
   private firstAudioRecorded = false;
   private outputMode: AudioOutputMode = 'speaker';
@@ -78,6 +137,8 @@ class GeminiLiveVoiceClient {
   private heartbeatTimer: number | null = null;
   private goAwayPending = false;
   private permissionChecked = false;
+  private lifecycleListenersAttached = false;
+  private lastMicEmitAt = 0;
 
   private state: LiveVoiceState = {
     status: 'disconnected',
@@ -85,6 +146,7 @@ class GeminiLiveVoiceClient {
     isMicActive: false,
     isMuted: false,
     isModelSpeaking: false,
+    speakerBlocked: false,
     micLevel: 0,
     liveUserTranscript: '',
     liveModelTranscript: '',
@@ -93,14 +155,83 @@ class GeminiLiveVoiceClient {
     latencyMs: null,
     reconnectAttempt: 0,
     maxReconnectAttempts: RECONNECT_DELAYS_MS.length,
+    pipeline: {
+      mic: 'idle',
+      ws: 'idle',
+      ai: 'idle',
+      speaker: 'idle',
+    },
   };
 
+  constructor() {
+    this.attachLifecycleListeners();
+  }
+
+  private attachLifecycleListeners() {
+    if (this.lifecycleListenersAttached || typeof window === 'undefined') return;
+    this.lifecycleListenersAttached = true;
+
+    const resumeAudioIfNeeded = () => {
+      if (!this.audioCtx || this.audioCtx.state === 'closed') return;
+      const s = this.audioCtx.state as string;
+      if (s === 'suspended' || s === 'interrupted') {
+        this.audioCtx
+          .resume()
+          .then(() => {
+            if (this.audioCtx?.state === 'running') {
+              this.state.speakerBlocked = false;
+              if (this.state.pipeline.speaker === 'warn') {
+                this.state.pipeline = { ...this.state.pipeline, speaker: 'ok' };
+              }
+              this.emitState();
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        resumeAudioIfNeeded();
+        if (
+          !this.manualDisconnect &&
+          this.lastOptions &&
+          this.state.status === 'error' &&
+          !this.fatalErrorReceived
+        ) {
+          this.scheduleReconnect(this.connectionGeneration, 300, 'Resuming live voice connection...');
+        }
+      }
+    });
+
+    window.addEventListener('online', () => {
+      if (
+        !this.manualDisconnect &&
+        this.lastOptions &&
+        !this.fatalErrorReceived &&
+        (this.state.status === 'reconnecting' || this.state.status === 'error')
+      ) {
+        this.clearTimers();
+        this.scheduleReconnect(this.connectionGeneration, 150, 'Network restored. Reconnecting...');
+      }
+    });
+
+    window.addEventListener('pageshow', resumeAudioIfNeeded);
+  }
+
   public getState(): LiveVoiceState {
-    return { ...this.state };
+    return {
+      ...this.state,
+      pipeline: { ...this.state.pipeline },
+    };
   }
 
   public setCallbacks(callbacks: LiveVoiceCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  private setPipeline(patch: Partial<LivePipelineStatus>) {
+    this.state.pipeline = { ...this.state.pipeline, ...patch };
   }
 
   public async checkMicPermission(): Promise<MicPermissionState> {
@@ -124,8 +255,9 @@ class GeminiLiveVoiceClient {
             this.state.micPermission =
               perm.state === 'granted' || perm.state === 'denied' || perm.state === 'prompt' ? perm.state : 'unknown';
             if (perm.state === 'denied') {
+              this.setPipeline({ mic: 'error' });
               this.state.error =
-                'Microphone permission denied. Enable microphone access in your browser site settings (lock icon) and reconnect.';
+                'Microphone permission denied. Allow Microphone in your browser site settings (lock icon) and reconnect.';
             } else if (perm.state === 'granted' && this.state.error?.toLowerCase().includes('microphone permission')) {
               this.state.error = null;
             }
@@ -145,8 +277,8 @@ class GeminiLiveVoiceClient {
     if (this.lastOptions) {
       this.lastOptions = { ...this.lastOptions, outputMode: mode };
     }
-    if (this.outputGain && this.outputCtx) {
-      this.outputGain.gain.setTargetAtTime(mode === 'speaker' ? 1.45 : 1.0, this.outputCtx.currentTime, 0.02);
+    if (this.outputGain && this.audioCtx && this.audioCtx.state !== 'closed') {
+      this.outputGain.gain.setTargetAtTime(mode === 'speaker' ? 1.55 : 1.0, this.audioCtx.currentTime, 0.02);
     }
   }
 
@@ -164,7 +296,7 @@ class GeminiLiveVoiceClient {
   }
 
   private emitState() {
-    this.callbacks.onStateChange?.({ ...this.state });
+    this.callbacks.onStateChange?.(this.getState());
   }
 
   private clearTimers() {
@@ -190,40 +322,113 @@ class GeminiLiveVoiceClient {
     }, HEARTBEAT_INTERVAL_MS);
   }
 
-  private ensureOutputAudioReady() {
+  /**
+   * Synchronously initialize & unlock the single shared AudioContext + fallback HTMLAudioElement
+   * inside a user gesture so mobile Chrome / Redmi / iOS Safari never block mic or speaker audio.
+   */
+  private ensureSharedAudioContext(): AudioContext {
     const AudioCtx =
       window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) {
       throw new Error('Web Audio API is not supported in this browser.');
     }
-    if (!this.outputCtx || this.outputCtx.state === 'closed') {
-      this.outputCtx = new AudioCtx({ sampleRate: 24000 });
-      const compressor = this.outputCtx.createDynamicsCompressor();
+
+    if (!this.audioCtx || this.audioCtx.state === 'closed') {
+      // Use device native sample rate (typically 48kHz / 44.1kHz on mobile) to avoid silent failures on Android/iOS
+      this.audioCtx = new AudioCtx();
+      this.workletLoaded = false;
+
+      const compressor = this.audioCtx.createDynamicsCompressor();
       compressor.threshold.value = -16;
       compressor.knee.value = 18;
       compressor.ratio.value = 4;
       compressor.attack.value = 0.003;
       compressor.release.value = 0.2;
 
-      const gain = this.outputCtx.createGain();
-      gain.gain.value = this.outputMode === 'speaker' ? 1.45 : 1.0;
+      const gain = this.audioCtx.createGain();
+      gain.gain.value = this.outputMode === 'speaker' ? 1.55 : 1.0;
 
       compressor.connect(gain);
-      gain.connect(this.outputCtx.destination);
+      gain.connect(this.audioCtx.destination);
       this.outputCompressor = compressor;
       this.outputGain = gain;
+
+      this.audioCtx.onstatechange = () => {
+        if (!this.audioCtx) return;
+        const st = this.audioCtx.state as string;
+        if (st === 'running') {
+          if (this.state.speakerBlocked || this.state.pipeline.speaker === 'warn') {
+            this.state.speakerBlocked = false;
+            this.setPipeline({ speaker: this.state.isModelSpeaking ? 'ok' : 'ok' });
+            this.emitState();
+          }
+        } else if ((st === 'suspended' || st === 'interrupted') && this.isSessionReady) {
+          this.state.speakerBlocked = true;
+          this.setPipeline({ speaker: 'warn' });
+          this.emitState();
+        }
+      };
     }
-    if (this.outputCtx.state === 'suspended') {
-      this.outputCtx.resume().catch(() => {});
+
+    const ctxState = this.audioCtx.state as string;
+    if (ctxState === 'suspended' || ctxState === 'interrupted') {
+      this.audioCtx.resume().catch(() => {});
     }
-    // Play a 1-sample silent impulse inside the user interaction gesture to guarantee autoplay unlock
+
+    // Play a 1-sample silent buffer synchronously to guarantee mobile speaker unlock
     try {
-      const silentBuf = this.outputCtx.createBuffer(1, 1, 24000);
-      const src = this.outputCtx.createBufferSource();
+      const silentBuf = this.audioCtx.createBuffer(1, 1, this.audioCtx.sampleRate);
+      const src = this.audioCtx.createBufferSource();
       src.buffer = silentBuf;
-      src.connect(this.outputCtx.destination);
+      src.connect(this.audioCtx.destination);
       src.start(0);
     } catch (_) {}
+
+    // Also unlock persistent HTMLAudioElement for fallback WAV playback on strict mobile browsers
+    try {
+      if (!this.fallbackAudioEl) {
+        this.fallbackAudioEl = new Audio();
+        this.fallbackAudioEl.preload = 'auto';
+        (this.fallbackAudioEl as any).playsInline = true;
+      }
+      this.fallbackAudioEl.volume = 1.0;
+      this.fallbackAudioEl.muted = false;
+      if (!this.state.isModelSpeaking) {
+        this.fallbackAudioEl.src = SILENT_WAV_DATA_URI;
+        const p = this.fallbackAudioEl.play();
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            if (!this.state.isModelSpeaking && this.fallbackAudioEl?.src === SILENT_WAV_DATA_URI) {
+              this.fallbackAudioEl.pause();
+            }
+          }).catch(() => {});
+        }
+      }
+    } catch (_) {}
+
+    return this.audioCtx;
+  }
+
+  /**
+   * User-triggered recovery action when mobile browser pauses/blocks speaker output.
+   */
+  public async unlockSpeaker(): Promise<boolean> {
+    try {
+      const ctx = this.ensureSharedAudioContext();
+      if ((ctx.state as string) !== 'running') {
+        await Promise.race([
+          ctx.resume(),
+          new Promise<void>((r) => window.setTimeout(r, 1200)),
+        ]);
+      }
+      const ok = ctx.state === 'running';
+      this.state.speakerBlocked = !ok;
+      this.setPipeline({ speaker: ok ? 'ok' : 'warn' });
+      this.emitState();
+      return ok;
+    } catch {
+      return false;
+    }
   }
 
   private async ensureMicStream(): Promise<MediaStream> {
@@ -233,12 +438,19 @@ class GeminiLiveVoiceClient {
 
     if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
       this.state.micPermission = 'unsupported';
-      throw new Error('Microphone requires an HTTPS secure connection.');
+      this.setPipeline({ mic: 'error' });
+      throw new Error('Mobile microphone requires an HTTPS secure link. Open the https:// app URL in Chrome or Safari.');
     }
 
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
       this.state.micPermission = 'unsupported';
-      throw new Error('Microphone API is unavailable in this browser. Type your question below instead.');
+      this.setPipeline({ mic: 'error' });
+      if (isEmbeddedWebView()) {
+        throw new Error(
+          'In-app browser detected (WhatsApp/Instagram/etc.). Tap the 3-dot menu and choose "Open in Chrome" or "Open in Safari" for voice.'
+        );
+      }
+      throw new Error('Microphone API is unavailable in this browser. Open in Chrome or Safari, or type your question below.');
     }
 
     try {
@@ -255,18 +467,35 @@ class GeminiLiveVoiceClient {
       return stream;
     } catch (err: any) {
       const name = err?.name || '';
-      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      // Some budget Android devices (e.g. Redmi/MIUI) reject strict constraint objects
+      if (name === 'OverconstrainedError' || name === 'TypeError') {
+        try {
+          const fallbackStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          this.mediaStream = fallbackStream;
+          this.state.micPermission = 'granted';
+          return fallbackStream;
+        } catch (fallbackErr: any) {
+          err = fallbackErr;
+        }
+      }
+
+      const finalName = err?.name || '';
+      if (finalName === 'NotAllowedError' || finalName === 'PermissionDeniedError') {
         this.state.micPermission = 'denied';
+        this.setPipeline({ mic: 'error' });
         throw new Error(
-          'Microphone permission blocked. Click the lock/site icon in your browser address bar, allow Microphone, and tap Start Live Voice again.'
+          'Microphone permission blocked. Tap the lock/site icon next to the URL, allow Microphone, and tap Start Live Voice again.'
         );
       }
-      if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      if (finalName === 'NotFoundError' || finalName === 'DevicesNotFoundError') {
+        this.setPipeline({ mic: 'error' });
         throw new Error('No microphone detected on this device. Connect a mic or headset and try again.');
       }
-      if (name === 'NotReadableError' || name === 'TrackStartError') {
-        throw new Error('Microphone is currently busy in another app or tab. Close the other app and try again.');
+      if (finalName === 'NotReadableError' || finalName === 'TrackStartError') {
+        this.setPipeline({ mic: 'error' });
+        throw new Error('Microphone is busy in another app or call. Close other apps and try again.');
       }
+      this.setPipeline({ mic: 'error' });
       throw new Error(err?.message || 'Unable to access microphone.');
     }
   }
@@ -289,6 +518,7 @@ class GeminiLiveVoiceClient {
       status: 'connecting',
       isMuted: false,
       isModelSpeaking: false,
+      speakerBlocked: false,
       micLevel: 0,
       liveUserTranscript: '',
       liveModelTranscript: '',
@@ -296,26 +526,40 @@ class GeminiLiveVoiceClient {
       modelName: LIVE_VOICE_MODEL,
       latencyMs: null,
       reconnectAttempt: 0,
+      pipeline: {
+        mic: options.withMic !== false ? 'pending' : 'idle',
+        ws: 'pending',
+        ai: 'idle',
+        speaker: 'pending',
+      },
     };
     this.emitState();
 
     try {
-      // Unlock 24kHz speaker output synchronously inside user gesture
-      this.ensureOutputAudioReady();
+      // 1. Unlock single shared AudioContext synchronously inside user tap gesture
+      const ctx = this.ensureSharedAudioContext();
+      this.setPipeline({ speaker: ctx.state === 'running' ? 'ok' : 'warn' });
+      if ((ctx.state as string) !== 'running') {
+        this.state.speakerBlocked = true;
+      }
 
+      // 2. Acquire & attach microphone stream onto the SAME AudioContext
       if (options.withMic !== false) {
         const stream = await this.ensureMicStream();
         if (gen !== this.connectionGeneration || this.manualDisconnect) {
           this.cleanupMic(true);
           return false;
         }
-        this.ensureMicProcessor(stream);
+        await this.ensureMicProcessor(stream);
+        this.setPipeline({ mic: 'ok' });
+        this.emitState();
       }
 
+      // 3. Open secure WebSocket (/api/live -> gemini-3.8-live)
       return await this.openWebSocket(options, gen);
     } catch (err: any) {
       if (gen !== this.connectionGeneration) return false;
-      this.cleanupMic(true);
+      this.cleanupMic(false);
       this.state.status = 'error';
       this.state.error = err?.message || 'Unable to start Gemini Live session.';
       this.emitState();
@@ -331,6 +575,8 @@ class GeminiLiveVoiceClient {
   private openWebSocket(options: LiveConnectOptions, gen: number): Promise<boolean> {
     this.closeSocketOnly();
     this.isSessionReady = false;
+    this.setPipeline({ ws: 'pending', ai: 'idle' });
+    this.emitState();
 
     const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const params = new URLSearchParams({
@@ -340,7 +586,16 @@ class GeminiLiveVoiceClient {
     });
     const wsUrl = `${wsProtocol}//${window.location.host}/api/live?${params.toString()}`;
 
-    const ws = new WebSocket(wsUrl);
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(wsUrl);
+    } catch (err: any) {
+      this.setPipeline({ ws: 'error' });
+      this.state.status = 'error';
+      this.state.error = `Could not open secure WebSocket (${wsProtocol}//). Check your connection and reload.`;
+      this.emitState();
+      return Promise.resolve(false);
+    }
     this.ws = ws;
 
     return new Promise<boolean>((resolve) => {
@@ -354,10 +609,19 @@ class GeminiLiveVoiceClient {
 
       const handshakeTimeout = window.setTimeout(() => {
         if (gen !== this.connectionGeneration || this.isSessionReady) return;
+        this.state.error =
+          this.state.pipeline.ws === 'ok'
+            ? 'Gemini Live AI took too long to respond on mobile network. Retrying...'
+            : 'Secure WebSocket connection timed out. Check mobile data / Wi-Fi and retry.';
+        this.setPipeline({
+          ws: this.state.pipeline.ws === 'ok' ? 'ok' : 'error',
+          ai: this.state.pipeline.ws === 'ok' ? 'error' : 'idle',
+        });
+        this.emitState();
         try {
           ws.close(4000, 'Handshake timeout');
         } catch (_) {}
-      }, 12000);
+      }, HANDSHAKE_TIMEOUT_MS);
 
       ws.onopen = () => {
         if (gen !== this.connectionGeneration || this.manualDisconnect) {
@@ -366,6 +630,8 @@ class GeminiLiveVoiceClient {
           settle(false);
           return;
         }
+        this.setPipeline({ ws: 'ok', ai: 'pending' });
+        this.emitState();
         this.startHeartbeat(ws, gen);
         ws.send(
           JSON.stringify({
@@ -385,6 +651,12 @@ class GeminiLiveVoiceClient {
 
           if (msg.type === 'pong') return;
 
+          if (msg.type === 'ws_connected') {
+            this.setPipeline({ ws: 'ok', ai: 'pending' });
+            this.emitState();
+            return;
+          }
+
           if (msg.type === 'ready') {
             window.clearTimeout(handshakeTimeout);
             this.isSessionReady = true;
@@ -393,13 +665,17 @@ class GeminiLiveVoiceClient {
             this.state.modelName = msg.model || LIVE_VOICE_MODEL;
             this.state.reconnectAttempt = 0;
             this.state.error = null;
+            this.setPipeline({
+              ws: 'ok',
+              ai: 'ok',
+              speaker: this.audioCtx?.state === 'running' ? 'ok' : 'warn',
+            });
             this.emitState();
             settle(true);
             return;
           }
 
           if (msg.type === 'go_away') {
-            // Server warned session is rotating; proactively reconnect keeping mic stream open
             this.goAwayPending = true;
             if (!this.state.isModelSpeaking) {
               this.scheduleReconnect(gen, 200, 'Refreshing live voice session...');
@@ -455,6 +731,7 @@ class GeminiLiveVoiceClient {
           if (msg.type === 'error') {
             window.clearTimeout(handshakeTimeout);
             this.state.error = msg.message || 'Gemini Live session error.';
+            this.setPipeline({ ai: 'error' });
             if (msg.fatal) {
               this.fatalErrorReceived = true;
               this.state.status = 'error';
@@ -479,6 +756,11 @@ class GeminiLiveVoiceClient {
       ws.onerror = () => {
         if (gen !== this.connectionGeneration || this.manualDisconnect) return;
         window.clearTimeout(handshakeTimeout);
+        this.setPipeline({ ws: 'error' });
+        if (!this.state.error) {
+          this.state.error = 'WebSocket error on mobile network. Reconnecting automatically...';
+        }
+        this.emitState();
         settle(false);
       };
 
@@ -503,12 +785,14 @@ class GeminiLiveVoiceClient {
           const attemptIdx = this.state.reconnectAttempt;
           if (attemptIdx < RECONNECT_DELAYS_MS.length) {
             const delay = RECONNECT_DELAYS_MS[attemptIdx];
-            this.scheduleReconnect(gen, delay);
+            this.scheduleReconnect(gen, delay, `Connection lost (code ${ev.code}). Reconnecting...`);
             settle(false);
             return;
           }
-          this.state.error = this.state.error || 'Connection dropped after multiple reconnect attempts. Tap Reconnect to resume.';
+          this.state.error =
+            this.state.error || 'Connection dropped on mobile network. Check signal and tap Reconnect.';
           this.state.status = 'error';
+          this.setPipeline({ ws: 'error' });
         } else if (this.fatalErrorReceived) {
           this.state.status = 'error';
         } else {
@@ -530,6 +814,7 @@ class GeminiLiveVoiceClient {
     this.state.reconnectAttempt = nextAttempt;
     this.state.status = 'reconnecting';
     this.state.error = statusMessage || null;
+    this.setPipeline({ ws: 'pending', ai: 'idle' });
     this.emitState();
 
     this.closeSocketOnly();
@@ -538,14 +823,16 @@ class GeminiLiveVoiceClient {
       this.reconnectTimer = null;
       if (gen !== this.connectionGeneration || this.manualDisconnect || !this.lastOptions) return;
       try {
+        this.ensureSharedAudioContext();
         if (this.lastOptions.withMic !== false) {
           const stream = await this.ensureMicStream();
-          this.ensureMicProcessor(stream);
+          await this.ensureMicProcessor(stream);
+          this.setPipeline({ mic: 'ok' });
         }
         await this.openWebSocket(this.lastOptions, gen);
       } catch (err: any) {
         if (gen !== this.connectionGeneration) return;
-        this.cleanupMic(true);
+        this.cleanupMic(false);
         this.state.status = 'error';
         this.state.error = err?.message || 'Reconnection failed.';
         this.emitState();
@@ -553,72 +840,104 @@ class GeminiLiveVoiceClient {
     }, delayMs);
   }
 
-  private ensureMicProcessor(stream: MediaStream) {
-    if (this.processor && this.inputCtx && this.inputCtx.state !== 'closed') {
-      if (this.inputCtx.state === 'suspended') {
-        this.inputCtx.resume().catch(() => {});
+  private handleMicSamples(inputData: Float32Array, actualSampleRate: number) {
+    let sumSquares = 0;
+    for (let i = 0; i < inputData.length; i++) {
+      sumSquares += inputData[i] * inputData[i];
+    }
+    const rms = Math.sqrt(sumSquares / inputData.length);
+    const level = this.state.isMuted ? 0 : Math.min(100, Math.round(rms * 460));
+    const now = performance.now();
+    if (Math.abs(level - this.state.micLevel) >= 4 && now - this.lastMicEmitAt > 65) {
+      this.lastMicEmitAt = now;
+      this.state.micLevel = level;
+      this.emitState();
+    }
+
+    if (this.state.isMuted || !this.isSessionReady || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    if (rms > 0.014) {
+      this.lastUserSpeechAt = now;
+      this.firstAudioRecorded = false;
+    }
+
+    const pcm16k = this.downsampleTo16kInt16(inputData, actualSampleRate);
+    if (pcm16k.length === 0) return;
+    const base64Pcm = this.int16ToBase64(pcm16k);
+    try {
+      this.ws.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
+    } catch (_) {}
+  }
+
+  private async ensureMicProcessor(stream: MediaStream) {
+    const ctx = this.ensureSharedAudioContext();
+
+    if ((this.workletNode || this.scriptProcessor) && ctx.state !== 'closed') {
+      const st = ctx.state as string;
+      if (st === 'suspended' || st === 'interrupted') {
+        ctx.resume().catch(() => {});
       }
       this.state.isMicActive = true;
       return;
     }
 
-    const AudioCtx =
-      window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    const source = ctx.createMediaStreamSource(stream);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+    silentGain.connect(ctx.destination);
 
-    this.inputCtx = new AudioCtx({ sampleRate: 16000 });
-    if (this.inputCtx.state === 'suspended') {
-      this.inputCtx.resume().catch(() => {});
+    this.micSource = source;
+    this.micSilentGain = silentGain;
+    const actualSampleRate = ctx.sampleRate || 48000;
+
+    // Prefer AudioWorkletNode (off-main-thread, reliable on Android Chrome & iOS Safari)
+    if (typeof AudioWorkletNode !== 'undefined' && ctx.audioWorklet) {
+      try {
+        if (!this.workletLoaded) {
+          const blob = new Blob([WORKLET_PROCESSOR_CODE], { type: 'application/javascript' });
+          this.workletBlobUrl = URL.createObjectURL(blob);
+          await ctx.audioWorklet.addModule(this.workletBlobUrl);
+          this.workletLoaded = true;
+        }
+        const node = new AudioWorkletNode(ctx, 'pcm-capture-processor', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          channelCount: 1,
+        });
+        node.port.onmessage = (event) => {
+          const samples = event.data;
+          if (samples instanceof Float32Array) {
+            this.handleMicSamples(samples, actualSampleRate);
+          }
+        };
+        source.connect(node);
+        node.connect(silentGain);
+        this.workletNode = node;
+        this.state.isMicActive = true;
+        return;
+      } catch (workletErr) {
+        console.warn('[GeminiLiveVoiceClient] AudioWorklet unavailable, falling back to ScriptProcessor:', workletErr);
+      }
     }
 
-    const source = this.inputCtx.createMediaStreamSource(stream);
-    const processor = this.inputCtx.createScriptProcessor(2048, 1, 1);
-    const silentGain = this.inputCtx.createGain();
-    silentGain.gain.value = 0;
-
+    // Fallback: ScriptProcessorNode
+    const processor = ctx.createScriptProcessor(2048, 1, 1);
+    processor.onaudioprocess = (event) => {
+      this.handleMicSamples(event.inputBuffer.getChannelData(0), actualSampleRate);
+    };
     source.connect(processor);
     processor.connect(silentGain);
-    silentGain.connect(this.inputCtx.destination);
-
-    this.processor = processor;
-    this.micSilentGain = silentGain;
+    this.scriptProcessor = processor;
     this.state.isMicActive = true;
-    this.emitState();
-
-    const actualSampleRate = this.inputCtx.sampleRate || 16000;
-
-    processor.onaudioprocess = (event) => {
-      const inputData = event.inputBuffer.getChannelData(0);
-
-      let sumSquares = 0;
-      for (let i = 0; i < inputData.length; i++) {
-        sumSquares += inputData[i] * inputData[i];
-      }
-      const rms = Math.sqrt(sumSquares / inputData.length);
-      const level = this.state.isMuted ? 0 : Math.min(100, Math.round(rms * 420));
-      if (Math.abs(level - this.state.micLevel) >= 3) {
-        this.state.micLevel = level;
-        this.emitState();
-      }
-
-      if (this.state.isMuted || !this.isSessionReady || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-
-      if (rms > 0.015) {
-        this.lastUserSpeechAt = performance.now();
-        this.firstAudioRecorded = false;
-      }
-
-      const pcm16k = this.resampleTo16kInt16(inputData, actualSampleRate);
-      const base64Pcm = this.int16ToBase64(pcm16k);
-      try {
-        this.ws.send(JSON.stringify({ type: 'audio', data: base64Pcm }));
-      } catch (_) {}
-    };
   }
 
-  private resampleTo16kInt16(input: Float32Array, inputRate: number): Int16Array {
+  /**
+   * Anti-aliased boxcar-averaged downsampler (48kHz / 44.1kHz -> 16kHz Int16 PCM).
+   * Dramatically improves speech clarity from Android/iOS microphones vs naive point-sampling.
+   */
+  private downsampleTo16kInt16(input: Float32Array, inputRate: number): Int16Array {
     if (inputRate === 16000) {
       const out = new Int16Array(input.length);
       for (let i = 0; i < input.length; i++) {
@@ -629,16 +948,26 @@ class GeminiLiveVoiceClient {
     }
 
     const ratio = inputRate / 16000;
-    const newLength = Math.round(input.length / ratio);
+    const newLength = Math.floor(input.length / ratio);
+    if (newLength <= 0) return new Int16Array(0);
+
     const out = new Int16Array(newLength);
-    for (let i = 0; i < newLength; i++) {
-      const pos = i * ratio;
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = input[idx] ?? 0;
-      const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
-      const sample = Math.max(-1, Math.min(1, s0 + frac * (s1 - s0)));
-      out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+    let offsetResult = 0;
+    let offsetBuffer = 0;
+
+    while (offsetResult < newLength) {
+      const nextOffsetBuffer = Math.min(input.length, Math.round((offsetResult + 1) * ratio));
+      let accum = 0;
+      let count = 0;
+      for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+        accum += input[i];
+        count++;
+      }
+      const avg = count > 0 ? accum / count : 0;
+      const sample = Math.max(-1, Math.min(1, avg));
+      out[offsetResult] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      offsetResult++;
+      offsetBuffer = nextOffsetBuffer;
     }
     return out;
   }
@@ -665,37 +994,60 @@ class GeminiLiveVoiceClient {
   }
 
   private enqueuePcm24kAudio(base64Pcm: string) {
-    if (!this.outputCtx || this.outputCtx.state === 'closed') {
-      this.ensureOutputAudioReady();
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureSharedAudioContext();
+    } catch {
+      return;
     }
-    if (!this.outputCtx || !this.outputCompressor) return;
-    if (this.outputCtx.state === 'suspended') {
-      this.outputCtx.resume().catch(() => {});
+    if (!this.outputCompressor) return;
+
+    const ctxState = ctx.state as string;
+    if (ctxState === 'suspended' || ctxState === 'interrupted') {
+      ctx.resume().catch(() => {});
     }
 
     const pcm16 = this.base64ToInt16(base64Pcm);
     if (pcm16.length === 0) return;
     this.currentTurnPcmChunks.push(pcm16);
 
+    // If AudioContext is blocked/suspended on mobile, remember PCM and let turn_complete fallback play via <audio>
+    if (ctx.state !== 'running') {
+      if (!this.state.speakerBlocked) {
+        this.state.speakerBlocked = true;
+        this.setPipeline({ speaker: 'warn' });
+        this.emitState();
+      }
+      return;
+    }
+
+    this.heardAnyWebAudioThisTurn = true;
+    if (this.state.speakerBlocked) {
+      this.state.speakerBlocked = false;
+    }
+
     const float32 = new Float32Array(pcm16.length);
     for (let i = 0; i < pcm16.length; i++) {
       float32[i] = pcm16[i] / 32768;
     }
 
-    const audioBuffer = this.outputCtx.createBuffer(1, float32.length, 24000);
+    // Web Audio automatically resamples 24kHz AudioBuffer to device native output rate
+    const audioBuffer = ctx.createBuffer(1, float32.length, 24000);
     audioBuffer.copyToChannel(float32, 0);
 
-    const source = this.outputCtx.createBufferSource();
+    const source = ctx.createBufferSource();
     source.buffer = audioBuffer;
     source.connect(this.outputCompressor);
 
-    const now = this.outputCtx.currentTime;
-    const startAt = Math.max(now + 0.01, this.nextStartTime);
+    const now = ctx.currentTime;
+    const jitterPad = isMobileBrowser() ? 0.055 : 0.015;
+    const startAt = this.nextStartTime > now ? this.nextStartTime : now + jitterPad;
     this.nextStartTime = startAt + audioBuffer.duration;
 
     this.activeSources.add(source);
     if (!this.state.isModelSpeaking) {
       this.state.isModelSpeaking = true;
+      this.setPipeline({ speaker: 'ok' });
       this.emitState();
     }
 
@@ -710,6 +1062,52 @@ class GeminiLiveVoiceClient {
     source.start(startAt);
   }
 
+  private playFallbackWavOnElement(wavBase64: string) {
+    try {
+      const binary = atob(wavBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const blob = new Blob([bytes.buffer], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+
+      if (this.fallbackBlobUrl) {
+        try {
+          URL.revokeObjectURL(this.fallbackBlobUrl);
+        } catch (_) {}
+      }
+      this.fallbackBlobUrl = url;
+
+      if (!this.fallbackAudioEl) {
+        this.fallbackAudioEl = new Audio();
+        (this.fallbackAudioEl as any).playsInline = true;
+      }
+
+      const audio = this.fallbackAudioEl;
+      audio.volume = 1.0;
+      audio.muted = false;
+      audio.src = url;
+      audio.onplay = () => {
+        this.state.isModelSpeaking = true;
+        this.state.speakerBlocked = false;
+        this.setPipeline({ speaker: 'ok' });
+        this.emitState();
+      };
+      audio.onended = () => {
+        this.state.isModelSpeaking = false;
+        this.emitState();
+      };
+      audio.play().catch(() => {
+        this.state.speakerBlocked = true;
+        this.setPipeline({ speaker: 'warn' });
+        this.emitState();
+      });
+    } catch {
+      this.state.speakerBlocked = true;
+      this.setPipeline({ speaker: 'warn' });
+      this.emitState();
+    }
+  }
+
   public clearPlaybackQueue() {
     for (const src of this.activeSources) {
       try {
@@ -720,6 +1118,12 @@ class GeminiLiveVoiceClient {
     }
     this.activeSources.clear();
     this.nextStartTime = 0;
+    if (this.fallbackAudioEl && !this.fallbackAudioEl.paused) {
+      try {
+        this.fallbackAudioEl.pause();
+        this.fallbackAudioEl.currentTime = 0;
+      } catch (_) {}
+    }
     if (this.state.isModelSpeaking) {
       this.state.isModelSpeaking = false;
       this.emitState();
@@ -729,12 +1133,19 @@ class GeminiLiveVoiceClient {
   private finalizeModelTurn(includeWav: boolean) {
     const transcript = this.state.liveModelTranscript.trim();
     const chunks = this.currentTurnPcmChunks;
+    const heardWebAudio = this.heardAnyWebAudioThisTurn;
     this.currentTurnPcmChunks = [];
     this.state.liveModelTranscript = '';
+    this.heardAnyWebAudioThisTurn = false;
 
     let wavBase64: string | undefined;
     if (includeWav && chunks.length > 0) {
       wavBase64 = this.pcmChunksToWavBase64(chunks, 24000);
+    }
+
+    // Mobile speaker safety net: if Web Audio stayed suspended during the turn, play full WAV via HTMLAudioElement
+    if (includeWav && wavBase64 && !heardWebAudio) {
+      this.playFallbackWavOnElement(wavBase64);
     }
 
     if (transcript || wavBase64) {
@@ -791,7 +1202,9 @@ class GeminiLiveVoiceClient {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isSessionReady || !text.trim()) {
       return false;
     }
-    this.ensureOutputAudioReady();
+    try {
+      this.ensureSharedAudioContext();
+    } catch (_) {}
     this.lastUserSpeechAt = performance.now();
     this.firstAudioRecorded = false;
     this.ws.send(JSON.stringify({ type: 'text', text: text.trim() }));
@@ -818,12 +1231,25 @@ class GeminiLiveVoiceClient {
   }
 
   private cleanupMic(stopTracks: boolean) {
-    if (this.processor) {
+    if (this.workletNode) {
       try {
-        this.processor.onaudioprocess = null;
-        this.processor.disconnect();
+        this.workletNode.port.onmessage = null;
+        this.workletNode.disconnect();
       } catch (_) {}
-      this.processor = null;
+      this.workletNode = null;
+    }
+    if (this.scriptProcessor) {
+      try {
+        this.scriptProcessor.onaudioprocess = null;
+        this.scriptProcessor.disconnect();
+      } catch (_) {}
+      this.scriptProcessor = null;
+    }
+    if (this.micSource) {
+      try {
+        this.micSource.disconnect();
+      } catch (_) {}
+      this.micSource = null;
     }
     if (this.micSilentGain) {
       try {
@@ -836,12 +1262,6 @@ class GeminiLiveVoiceClient {
         this.mediaStream.getTracks().forEach((t) => t.stop());
       } catch (_) {}
       this.mediaStream = null;
-    }
-    if (this.inputCtx) {
-      try {
-        this.inputCtx.close().catch(() => {});
-      } catch (_) {}
-      this.inputCtx = null;
     }
     this.state.isMicActive = false;
     this.state.micLevel = 0;
@@ -856,12 +1276,15 @@ class GeminiLiveVoiceClient {
     this.cleanupMic(true);
     this.closeSocketOnly();
     this.currentTurnPcmChunks = [];
+    this.heardAnyWebAudioThisTurn = false;
     this.state.status = 'disconnected';
     this.state.isMicActive = false;
     this.state.isMuted = false;
+    this.state.speakerBlocked = false;
     this.state.reconnectAttempt = 0;
     this.state.liveUserTranscript = '';
     this.state.liveModelTranscript = '';
+    this.setPipeline({ mic: 'idle', ws: 'idle', ai: 'idle', speaker: 'idle' });
     this.emitState();
   }
 }

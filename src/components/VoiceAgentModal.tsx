@@ -868,6 +868,68 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                     }`}
               </p>
 
+              {/* Compact 4-Stage Mobile Voice Status Strip (Mic -> WSS -> Live AI -> Speaker) */}
+              {(isLiveConnected || isLiveBusy || liveState.status === 'error') && (
+                <div className="mt-2.5 flex flex-wrap items-center justify-center gap-1.5 text-[10px] font-bold">
+                  {(
+                    [
+                      { key: 'mic', label: 'Mic', state: liveState.pipeline.mic },
+                      { key: 'ws', label: 'WSS', state: liveState.pipeline.ws },
+                      { key: 'ai', label: 'Live AI', state: liveState.pipeline.ai },
+                      { key: 'speaker', label: 'Speaker', state: liveState.pipeline.speaker },
+                    ] as const
+                  ).map((step, idx) => (
+                    <React.Fragment key={step.key}>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 ${
+                          step.state === 'ok'
+                            ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            : step.state === 'pending'
+                            ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                            : step.state === 'warn'
+                            ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
+                            : step.state === 'error'
+                            ? 'border-red-500/50 bg-red-500/15 text-red-300'
+                            : 'border-slate-700 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            step.state === 'ok'
+                              ? 'bg-emerald-400'
+                              : step.state === 'pending'
+                              ? 'bg-amber-400 animate-pulse'
+                              : step.state === 'warn'
+                              ? 'bg-amber-300 animate-pulse'
+                              : step.state === 'error'
+                              ? 'bg-red-400'
+                              : 'bg-slate-500'
+                          }`}
+                        />
+                        {step.label}
+                      </span>
+                      {idx < 3 && <span className="text-slate-600">→</span>}
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+
+              {liveState.speakerBlocked && (
+                <div className="mt-2.5 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      voiceAgent.unlockAudio();
+                      liveVoiceClient.unlockSpeaker();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 py-1.5 text-xs font-black text-slate-950 shadow-lg hover:bg-amber-400 transition-colors cursor-pointer"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" />
+                    <span>Tap to Enable Mobile Speaker</span>
+                  </button>
+                </div>
+              )}
+
               {liveState.micPermission === 'denied' && !liveState.error && (
                 <div className="mt-2.5 inline-flex items-center space-x-2 rounded-xl border border-amber-500/40 bg-amber-950/60 px-3 py-1.5 text-xs text-amber-200">
                   <AlertCircle className="h-3.5 w-3.5 text-amber-400 shrink-0" />

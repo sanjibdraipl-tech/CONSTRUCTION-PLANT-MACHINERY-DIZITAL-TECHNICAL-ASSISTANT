@@ -1080,7 +1080,12 @@ async function startServer() {
   });
 
   // WebSocket Bridge for Real-Time Two-Way Gemini Live Audio (/api/live -> gemini-3.8-live on v1beta)
-  const liveWss = new WebSocketServer({ noServer: true });
+  // Disable perMessageDeflate to avoid mobile browser/proxy stalls on streaming PCM JSON frames.
+  const liveWss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: 2 * 1024 * 1024,
+  });
 
   server.on('upgrade', (request, socket, head) => {
     try {
@@ -1126,7 +1131,10 @@ async function startServer() {
     let sessionPromise: Promise<LiveSession> | null = null;
     let setupComplete = false;
     let isClosed = false;
-    let isAlive = true;
+    let missedPongs = 0;
+
+    // Immediately confirm Stage 2 (secure WebSocket) is connected for mobile clients
+    sendJson({ type: 'ws_connected', model: LIVE_VOICE_MODEL });
 
     const pendingInputs: Array<
       { kind: 'audio'; data: string } | { kind: 'audioStreamEnd' } | { kind: 'text'; text: string }
@@ -1153,21 +1161,21 @@ async function startServer() {
       }
     };
 
-    // Keep WebSocket alive through reverse proxies (Cloud Run idle timeout protection)
+    // Keep WebSocket alive through reverse proxies while tolerating brief mobile 4G/screen-dim delays
     clientWs.on('pong', () => {
-      isAlive = true;
+      missedPongs = 0;
     });
     const heartbeatInterval = setInterval(() => {
       if (isClosed || clientWs.readyState !== WebSocket.OPEN) return;
-      if (!isAlive) {
+      if (missedPongs >= 2) {
         clientWs.terminate();
         return;
       }
-      isAlive = false;
+      missedPongs += 1;
       try {
         clientWs.ping();
       } catch (_) {}
-    }, 25000);
+    }, 30000);
 
     const connectLiveSession = (
       voiceName: string,
@@ -1183,9 +1191,23 @@ async function startServer() {
         language === 'bn-IN' || language === 'hi-IN' || language === 'en-IN' ? language : 'auto';
 
       let readySent = false;
+      const setupTimeout = setTimeout(() => {
+        if (!readySent && !isClosed) {
+          sendJson({
+            type: 'error',
+            fatal: false,
+            message: 'Gemini Live AI handshake timed out. Please retry.',
+          });
+          if (clientWs.readyState === WebSocket.OPEN) {
+            clientWs.close(1011, 'Gemini Live setup timeout');
+          }
+        }
+      }, 18000);
+
       const emitReady = () => {
         if (readySent || isClosed) return;
         readySent = true;
+        clearTimeout(setupTimeout);
         setupComplete = true;
         sendJson({
           type: 'ready',
@@ -1265,6 +1287,7 @@ async function startServer() {
               }
             },
             onerror: (err: any) => {
+              clearTimeout(setupTimeout);
               const errMsg = err?.message || 'Gemini Live upstream error';
               console.error('[PlantMitra Live] Upstream Gemini Live error:', errMsg);
               const isFatal = /api key|permission|unauthenticated|not found|invalid_argument/i.test(errMsg);
@@ -1275,6 +1298,7 @@ async function startServer() {
               });
             },
             onclose: (ev: any) => {
+              clearTimeout(setupTimeout);
               const code = typeof ev?.code === 'number' ? ev.code : 1006;
               const reason = ev?.reason || 'Live session ended';
               if (!isClosed) {
@@ -1303,6 +1327,7 @@ async function startServer() {
           return liveSession;
         })
         .catch((err: any) => {
+          clearTimeout(setupTimeout);
           const errMsg = err?.message || 'Failed to connect to Gemini Live';
           console.error('[PlantMitra Live] Failed to open Gemini Live session:', errMsg);
           if (!isClosed) {
@@ -1331,7 +1356,7 @@ async function startServer() {
         const msg = JSON.parse(raw.toString());
 
         if (msg.type === 'ping') {
-          isAlive = true;
+          missedPongs = 0;
           sendJson({ type: 'pong', ts: Date.now() });
           return;
         }
@@ -1355,7 +1380,7 @@ async function startServer() {
             session.sendRealtimeInput({
               audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
             });
-          } else if (pendingInputs.length < 40) {
+          } else if (pendingInputs.length < 60) {
             pendingInputs.push({ kind: 'audio', data: msg.data });
           }
           return;

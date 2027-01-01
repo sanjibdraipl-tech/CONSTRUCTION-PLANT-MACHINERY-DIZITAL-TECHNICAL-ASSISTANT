@@ -158,10 +158,11 @@ class VoiceAgentEngine {
         if (!this.audioContext || this.audioContext.state === 'closed') {
           this.audioContext = new AudioCtx();
         }
-        if (this.audioContext.state === 'suspended') {
+        const ctxState = this.audioContext.state as string;
+        if (ctxState === 'suspended' || ctxState === 'interrupted') {
           this.audioContext.resume().catch(() => {});
         }
-        const buffer = this.audioContext.createBuffer(1, 1, 22050);
+        const buffer = this.audioContext.createBuffer(1, 1, this.audioContext.sampleRate || 22050);
         const source = this.audioContext.createBufferSource();
         source.buffer = buffer;
         source.connect(this.audioContext.destination);
@@ -174,6 +175,7 @@ class VoiceAgentEngine {
       if (!this.sharedAudio) {
         this.sharedAudio = new Audio();
         this.sharedAudio.preload = 'auto';
+        (this.sharedAudio as any).playsInline = true;
       }
       this.sharedAudio.volume = 1.0;
       this.sharedAudio.muted = false;
@@ -465,8 +467,15 @@ class VoiceAgentEngine {
         if (!this.audioContext || this.audioContext.state === 'closed') {
           this.audioContext = new AudioCtx();
         }
-        if (this.audioContext.state === 'suspended') {
-          await this.audioContext.resume();
+        const ctxState = this.audioContext.state as string;
+        if (ctxState === 'suspended' || ctxState === 'interrupted') {
+          await Promise.race([
+            this.audioContext.resume(),
+            new Promise<void>((r) => window.setTimeout(r, 1200)),
+          ]);
+        }
+        if (this.audioContext.state !== 'running') {
+          throw new Error(`AudioContext not running (${this.audioContext.state})`);
         }
 
         const decoded = await this.audioContext.decodeAudioData(bytes.buffer.slice(0));
