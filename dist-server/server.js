@@ -130,13 +130,28 @@ function getClientIp(req) {
   }
   return req.socket?.remoteAddress || "unknown";
 }
-function isOriginAllowedForUpgrade(origin, hostHeader) {
+function isOriginAllowedForUpgrade(origin, hostHeader, forwardedHostHeader) {
   if (!origin) return { allowed: true, isCrossOrigin: false };
   const normalizedOrigin = origin.trim().replace(/\/+$/, "");
   try {
     const parsedOrigin = new URL(normalizedOrigin);
-    const reqHost = (hostHeader || "").toLowerCase();
-    const sameOrigin = Boolean(reqHost && parsedOrigin.host.toLowerCase() === reqHost);
+    const originHost = parsedOrigin.host.toLowerCase();
+    const candidateHosts = /* @__PURE__ */ new Set();
+    if (hostHeader) candidateHosts.add(hostHeader.toLowerCase().trim());
+    const xfhRaw = Array.isArray(forwardedHostHeader) ? forwardedHostHeader[0] : forwardedHostHeader;
+    if (xfhRaw) {
+      for (const h of xfhRaw.split(",")) {
+        const trimmed = h.toLowerCase().trim();
+        if (trimmed) candidateHosts.add(trimmed);
+      }
+    }
+    if (process.env.APP_URL) {
+      try {
+        candidateHosts.add(new URL(process.env.APP_URL).host.toLowerCase());
+      } catch {
+      }
+    }
+    const sameOrigin = candidateHosts.has(originHost);
     if (sameOrigin) return { allowed: true, isCrossOrigin: false };
     if (ALLOWED_ORIGINS.includes(normalizedOrigin)) return { allowed: true, isCrossOrigin: true };
     return { allowed: false, isCrossOrigin: true };
@@ -1088,16 +1103,24 @@ async function startServer() {
       }
       const originCheck = isOriginAllowedForUpgrade(
         typeof request.headers.origin === "string" ? request.headers.origin : void 0,
-        typeof request.headers.host === "string" ? request.headers.host : void 0
+        typeof request.headers.host === "string" ? request.headers.host : void 0,
+        request.headers["x-forwarded-host"]
       );
       if (!originCheck.allowed) {
-        console.warn("[PlantMitra Live] Rejected WebSocket upgrade from disallowed origin:", request.headers.origin);
+        console.warn(
+          "[PlantMitra Live] Rejected WebSocket upgrade from disallowed origin:",
+          request.headers.origin,
+          "| host:",
+          request.headers.host,
+          "| x-forwarded-host:",
+          request.headers["x-forwarded-host"] || "(none)"
+        );
         socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
         socket.destroy();
         return;
       }
       const ip = getClientIp(request);
-      if (!checkRateLimit("live-ws", ip, 20)) {
+      if (!checkRateLimit("live-ws", ip, 40)) {
         console.warn("[PlantMitra Live] Rate-limited WebSocket upgrade attempt");
         socket.write("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n");
         socket.destroy();
@@ -1135,7 +1158,8 @@ async function startServer() {
     const ticketParam = reqUrl.searchParams.get("ticket");
     const originCheck = isOriginAllowedForUpgrade(
       typeof request.headers.origin === "string" ? request.headers.origin : void 0,
-      typeof request.headers.host === "string" ? request.headers.host : void 0
+      typeof request.headers.host === "string" ? request.headers.host : void 0,
+      request.headers["x-forwarded-host"]
     );
     if (originCheck.isCrossOrigin && !ticketParam) {
       console.warn("[PlantMitra Live] Rejected cross-origin WebSocket without session ticket");
