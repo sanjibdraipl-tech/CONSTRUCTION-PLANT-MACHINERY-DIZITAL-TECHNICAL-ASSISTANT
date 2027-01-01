@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { voiceAgent, VoiceState, AudioOutputMode, VoiceLanguage } from '../utils/voiceAgent';
 import { liveVoiceClient, LiveVoiceState, LIVE_VOICE_MODEL } from '../utils/liveVoiceClient';
+import { apiUrl } from '../utils/apiConfig';
 import { Equipment } from '../types';
 
 interface VoiceAgentModalProps {
@@ -249,7 +250,7 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
     setIsProcessing(true);
 
     try {
-      const res = await fetch('/api/chat', {
+      const res = await fetch(apiUrl('/api/chat'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

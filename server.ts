@@ -1,5 +1,6 @@
 import express, { Request, Response } from 'express';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
@@ -27,6 +28,7 @@ const envPort =
 const defaultAppPort = process.env.DEFAULT_APP_PORT ? parseInt(process.env.DEFAULT_APP_PORT, 10) : 3000;
 const PORT = (cliPort && !Number.isNaN(cliPort) ? cliPort : undefined) || envPort || defaultAppPort;
 
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '15mb' }));
 
 // Verified model assignments:
@@ -157,11 +159,62 @@ const LIVE_SESSION_SECRET =
 
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
-  .map((s) => s.trim())
+  .map((s) => s.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
+function getClientIp(req: { headers: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string } }): string {
+  const xff = req.headers['x-forwarded-for'];
+  if (typeof xff === 'string' && xff.trim()) {
+    return xff.split(',')[0].trim();
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function isOriginAllowedForUpgrade(origin: string | undefined, hostHeader: string | undefined): {
+  allowed: boolean;
+  isCrossOrigin: boolean;
+} {
+  // Non-browser clients (e.g., health checks, CLI probes) have no Origin header
+  if (!origin) return { allowed: true, isCrossOrigin: false };
+  const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+  try {
+    const parsedOrigin = new URL(normalizedOrigin);
+    const reqHost = (hostHeader || '').toLowerCase();
+    const sameOrigin = Boolean(reqHost && parsedOrigin.host.toLowerCase() === reqHost);
+    if (sameOrigin) return { allowed: true, isCrossOrigin: false };
+    if (ALLOWED_ORIGINS.includes(normalizedOrigin)) return { allowed: true, isCrossOrigin: true };
+    return { allowed: false, isCrossOrigin: true };
+  } catch {
+    return { allowed: false, isCrossOrigin: true };
+  }
+}
+
+// Lightweight in-memory sliding-window rate limiter (per IP + bucket)
+const rateBuckets = new Map<string, number[]>();
+const RATE_WINDOW_MS = 60_000;
+
+function checkRateLimit(bucket: string, ip: string, maxRequests: number): boolean {
+  const now = Date.now();
+  const key = `${bucket}:${ip}`;
+  const recent = (rateBuckets.get(key) || []).filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (recent.length >= maxRequests) {
+    rateBuckets.set(key, recent);
+    return false;
+  }
+  recent.push(now);
+  rateBuckets.set(key, recent);
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (v.length === 0 || now - v[v.length - 1] > RATE_WINDOW_MS) {
+        rateBuckets.delete(k);
+      }
+    }
+  }
+  return true;
+}
+
 function applyAllowlistedCors(req: Request, res: Response): void {
-  const origin = req.headers.origin;
+  const origin = req.headers.origin?.replace(/\/+$/, '');
   if (!origin || ALLOWED_ORIGINS.length === 0) return;
   if (ALLOWED_ORIGINS.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
@@ -170,6 +223,28 @@ function applyAllowlistedCors(req: Request, res: Response): void {
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   }
 }
+
+// Apply allowlisted CORS + per-route rate limits to all /api/* routes (never wildcard '*' CORS).
+app.use('/api', (req: Request, res: Response, next) => {
+  applyAllowlistedCors(req, res);
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  const ip = getClientIp(req);
+  if (req.path === '/live/auth' && !checkRateLimit('live-auth', ip, 30)) {
+    return res.status(429).json({ ok: false, error: 'Too many authentication requests. Please wait a minute.' });
+  }
+  if (req.path === '/chat' && !checkRateLimit('chat', ip, 30)) {
+    return res.status(429).json({ error: 'Too many chat requests. Please wait a minute.' });
+  }
+  if (req.path === '/diagnose' && !checkRateLimit('diagnose', ip, 20)) {
+    return res.status(429).json({ error: 'Too many diagnostic requests. Please wait a minute.' });
+  }
+  if (req.path === '/voice/speak' && !checkRateLimit('tts', ip, 30)) {
+    return res.status(429).json({ error: 'Too many speech requests. Please wait a minute.' });
+  }
+  next();
+});
 
 function issueLiveSessionTicket(): { ticket: string; expiresAt: number; ttlMs: number } {
   const expiresAt = Date.now() + LIVE_TICKET_TTL_MS;
@@ -203,12 +278,7 @@ function verifyLiveSessionTicket(ticket: string): { valid: boolean; reason?: str
 }
 
 // Health check endpoint
-app.options('/api/health', (req: Request, res: Response) => {
-  applyAllowlistedCors(req, res);
-  res.sendStatus(204);
-});
-app.get('/api/health', (req: Request, res: Response) => {
-  applyAllowlistedCors(req, res);
+app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
     service: 'PlantMitra P&M Engineering + Gemini Live Voice Engine',
@@ -221,6 +291,7 @@ app.get('/api/health', (req: Request, res: Response) => {
     liveApiVersion: 'v1beta',
     liveWebSocketPath: '/api/live',
     sessionResumptionSupported: true,
+    corsOriginsConfigured: ALLOWED_ORIGINS.length,
     supportedLanguages: ['auto', 'bn-IN', 'hi-IN', 'en-IN'],
     timestamp: new Date().toISOString(),
   });
@@ -228,12 +299,7 @@ app.get('/api/health', (req: Request, res: Response) => {
 
 // Pre-flight authentication & short-lived session ticket endpoint for Gemini Live clients.
 // Verifies backend availability and credential readiness without ever exposing permanent API keys.
-app.options('/api/live/auth', (req: Request, res: Response) => {
-  applyAllowlistedCors(req, res);
-  res.sendStatus(204);
-});
-app.post('/api/live/auth', (req: Request, res: Response) => {
-  applyAllowlistedCors(req, res);
+app.post('/api/live/auth', (_req: Request, res: Response) => {
   if (!liveAi) {
     return res.status(503).json({
       ok: false,
@@ -1153,12 +1219,25 @@ async function startServer() {
       }
     });
   } else {
-    // Serve static files from dist
+    // Serve static files from dist when built in full-stack mode; otherwise act as a standalone API + WSS backend
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.resolve(distPath, 'index.html'));
-    });
+    const indexHtmlPath = path.resolve(distPath, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      app.use(express.static(distPath));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      app.get('/', (_req: Request, res: Response) => {
+        res.json({
+          status: 'ok',
+          service: 'PlantMitra API & Gemini Live WebSocket Backend',
+          health: '/api/health',
+          liveWebSocket: '/api/live',
+          liveModel: LIVE_VOICE_MODEL,
+        });
+      });
+    }
   }
 
   const server = app.listen(PORT, '0.0.0.0', () => {
@@ -1182,13 +1261,34 @@ async function startServer() {
   server.on('upgrade', (request, socket, head) => {
     try {
       const reqUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-      if (reqUrl.pathname === '/api/live') {
-        liveWss.handleUpgrade(request, socket, head, (ws) => {
-          liveWss.emit('connection', ws, request);
-        });
-      } else {
+      if (reqUrl.pathname !== '/api/live') {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
         socket.destroy();
+        return;
       }
+
+      const originCheck = isOriginAllowedForUpgrade(
+        typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+        typeof request.headers.host === 'string' ? request.headers.host : undefined
+      );
+      if (!originCheck.allowed) {
+        console.warn('[PlantMitra Live] Rejected WebSocket upgrade from disallowed origin:', request.headers.origin);
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      const ip = getClientIp(request);
+      if (!checkRateLimit('live-ws', ip, 20)) {
+        console.warn('[PlantMitra Live] Rate-limited WebSocket upgrade attempt');
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+
+      liveWss.handleUpgrade(request, socket, head, (ws) => {
+        liveWss.emit('connection', ws, request);
+      });
     } catch {
       socket.destroy();
     }
@@ -1218,6 +1318,22 @@ async function startServer() {
     const initialOutputMode = reqUrl.searchParams.get('outputMode') || 'speaker';
     const initialLanguage = reqUrl.searchParams.get('language') || 'auto';
     const ticketParam = reqUrl.searchParams.get('ticket');
+    const originCheck = isOriginAllowedForUpgrade(
+      typeof request.headers.origin === 'string' ? request.headers.origin : undefined,
+      typeof request.headers.host === 'string' ? request.headers.host : undefined
+    );
+
+    if (originCheck.isCrossOrigin && !ticketParam) {
+      console.warn('[PlantMitra Live] Rejected cross-origin WebSocket without session ticket');
+      sendJson({
+        type: 'error',
+        code: 'AUTH_TICKET_REQUIRED',
+        fatal: false,
+        message: 'Session ticket required for cross-origin voice connections.',
+      });
+      clientWs.close(4401, 'Session ticket required');
+      return;
+    }
 
     if (ticketParam) {
       const check = verifyLiveSessionTicket(ticketParam);

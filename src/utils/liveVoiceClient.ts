@@ -13,6 +13,7 @@
  */
 
 import { AudioOutputMode, VoiceLanguage } from './voiceAgent';
+import { resolveLiveEndpoints } from './apiConfig';
 import { Equipment } from '../types';
 
 export const LIVE_VOICE_MODEL = 'gemini-3.8-live';
@@ -166,35 +167,6 @@ function getNetworkEffectiveType(): string {
   return conn?.effectiveType || conn?.type || (navigator.onLine ? 'connected' : 'offline');
 }
 
-function resolveBackendEndpoints(): { apiBase: string; wsBase: string; wsTargetLabel: string } {
-  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
-  const configuredApi = (env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
-  const configuredWs = (env.VITE_LIVE_WS_URL || '').trim().replace(/\/+$/, '');
-
-  if (typeof window === 'undefined') {
-    return { apiBase: configuredApi, wsBase: configuredWs, wsTargetLabel: configuredWs || '/api/live' };
-  }
-
-  const defaultProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const apiBase = configuredApi || '';
-
-  let wsBase = configuredWs;
-  if (!wsBase) {
-    if (configuredApi) {
-      try {
-        const u = new URL(configuredApi);
-        wsBase = `${u.protocol === 'https:' ? 'wss:' : 'ws:'}//${u.host}/api/live`;
-      } catch {
-        wsBase = `${defaultProto}//${window.location.host}/api/live`;
-      }
-    } else {
-      wsBase = `${defaultProto}//${window.location.host}/api/live`;
-    }
-  }
-
-  return { apiBase, wsBase, wsTargetLabel: wsBase };
-}
-
 class GeminiLiveVoiceClient {
   private ws: WebSocket | null = null;
 
@@ -262,7 +234,7 @@ class GeminiLiveVoiceClient {
     resumptionStatus: 'none',
     hasSessionHandle: false,
     wsReadyState: 'CLOSED',
-    wsTarget: resolveBackendEndpoints().wsTargetLabel,
+    wsTarget: resolveLiveEndpoints().wsTargetLabel,
     authStatus: 'idle',
     setupComplete: false,
     audioInputEngine: 'none',
@@ -521,7 +493,11 @@ class GeminiLiveVoiceClient {
       return { ok: true };
     }
 
-    const { apiBase } = resolveBackendEndpoints();
+    const { apiBase, configError } = resolveLiveEndpoints();
+    if (configError) {
+      this.state.authStatus = 'failed';
+      return { ok: false, fatal: true, error: configError };
+    }
     const authUrl = `${apiBase}/api/live/auth`;
     this.state.authStatus = 'verifying';
     this.emitState();
@@ -920,7 +896,15 @@ class GeminiLiveVoiceClient {
     this.setPipeline({ ws: 'pending', ai: 'idle' });
     this.emitState();
 
-    const { wsBase, wsTargetLabel } = resolveBackendEndpoints();
+    const { wsBase, wsTargetLabel, configError } = resolveLiveEndpoints();
+    if (configError) {
+      this.fatalErrorReceived = true;
+      this.setPipeline({ ws: 'error', ai: 'idle' });
+      this.state.status = 'error';
+      this.state.error = configError;
+      this.emitState();
+      return Promise.resolve(false);
+    }
     const params = new URLSearchParams({
       voice: options.voiceName || 'Fenrir',
       outputMode: options.outputMode || 'speaker',

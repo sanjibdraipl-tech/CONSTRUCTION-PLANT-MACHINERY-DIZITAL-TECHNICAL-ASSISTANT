@@ -25,6 +25,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { Equipment } from '../types';
+import { apiUrl } from '../utils/apiConfig';
 import { voiceAgent, VoiceState } from '../utils/voiceAgent';
 
 interface TechnicalDiagnosticViewProps {
@@ -230,7 +231,7 @@ export const TechnicalDiagnosticView: React.FC<TechnicalDiagnosticViewProps> = (
     setDiagnosticResult(null);
 
     try {
-      const response = await fetch('/api/diagnose', {
+      const response = await fetch(apiUrl('/api/diagnose'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

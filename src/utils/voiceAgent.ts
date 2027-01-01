@@ -9,6 +9,8 @@
  * - Per-message Play / Pause / Stop / Replay Audio controls with WAV caching
  */
 
+import { apiUrl } from './apiConfig';
+
 export type AudioOutputMode = 'headphone' | 'speaker';
 export type ResponseMode = 'audio-text' | 'text-only';
 export type GentsVoiceType = 'fenrir' | 'puck' | 'charon';
@@ -358,7 +360,7 @@ class VoiceAgentEngine {
       let cached = !options?.forceRefresh ? this.audioCache.get(cacheKey) : undefined;
 
       if (!cached) {
-        const res = await fetch('/api/voice/speak', {
+        const res = await fetch(apiUrl('/api/voice/speak'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

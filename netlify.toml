@@ -1,0 +1,18 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# Keep SPA routes working on Netlify static hosting.
+# NOTE: Netlify static hosting does NOT run server.ts or persistent WebSockets (/api/live).
+# Set VITE_API_BASE_URL in Netlify Site Configuration -> Environment Variables
+# to your deployed Node backend URL (e.g. https://plantmitra-live-backend.onrender.com),
+# then trigger "Clear cache and deploy site".
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"

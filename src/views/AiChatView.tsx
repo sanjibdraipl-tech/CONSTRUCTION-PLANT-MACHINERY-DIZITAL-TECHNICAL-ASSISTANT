@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { Equipment } from '../types';
 import { voiceAgent, VoiceState, VoiceLanguage } from '../utils/voiceAgent';
+import { apiUrl } from '../utils/apiConfig';
 
 interface AiChatViewProps {
   equipmentList: Equipment[];
@@ -168,7 +169,7 @@ Speak using the microphone button or type your question below to receive answers
       const activeEq = equipmentList.find((e) => e.equipmentId === selectedEquipmentId) || equipmentList[0];
 
       const activeLang = voiceAgent.getState().language;
-      const res = await fetch('/api/chat', {
+      const res = await fetch(apiUrl('/api/chat'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
