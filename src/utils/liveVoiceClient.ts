@@ -18,8 +18,16 @@ import { Equipment } from '../types';
 export const LIVE_VOICE_MODEL = 'gemini-3.8-live';
 
 export type LiveConnectionStatus = 'disconnected' | 'connecting' | 'reconnecting' | 'connected' | 'error';
+export type LiveDisplayStatus =
+  | 'Connecting'
+  | 'Connected'
+  | 'Listening'
+  | 'AI Responding'
+  | 'Reconnecting'
+  | 'Disconnected';
 export type MicPermissionState = 'unknown' | 'prompt' | 'granted' | 'denied' | 'unsupported';
 export type PipelineStepState = 'idle' | 'pending' | 'ok' | 'warn' | 'error';
+export type SessionResumptionStatus = 'none' | 'active' | 'resuming' | 'resumed' | 'failed';
 
 export interface LivePipelineStatus {
   mic: PipelineStepState;
@@ -38,6 +46,7 @@ export interface LiveConnectOptions {
 
 export interface LiveVoiceState {
   status: LiveConnectionStatus;
+  displayStatus: LiveDisplayStatus;
   micPermission: MicPermissionState;
   isMicActive: boolean;
   isMuted: boolean;
@@ -47,10 +56,15 @@ export interface LiveVoiceState {
   liveUserTranscript: string;
   liveModelTranscript: string;
   error: string | null;
+  audioError: string | null;
   modelName: string;
   latencyMs: number | null;
   reconnectAttempt: number;
   maxReconnectAttempts: number;
+  resumptionStatus: SessionResumptionStatus;
+  wsReadyState: string;
+  lastCloseCode: number | null;
+  lastCloseReason: string | null;
   pipeline: LivePipelineStatus;
 }
 
@@ -129,6 +143,11 @@ class GeminiLiveVoiceClient {
   private callbacks: LiveVoiceCallbacks = {};
 
   private isSessionReady = false;
+  private isConnecting = false;
+  private pendingMicPromise: Promise<MediaStream> | null = null;
+  private latestSessionHandle: string | null = null;
+  private lastPongAt = 0;
+  private stalePingTimer: number | null = null;
   private manualDisconnect = false;
   private fatalErrorReceived = false;
   private connectionGeneration = 0;
@@ -142,6 +161,7 @@ class GeminiLiveVoiceClient {
 
   private state: LiveVoiceState = {
     status: 'disconnected',
+    displayStatus: 'Disconnected',
     micPermission: 'unknown',
     isMicActive: false,
     isMuted: false,
@@ -151,10 +171,15 @@ class GeminiLiveVoiceClient {
     liveUserTranscript: '',
     liveModelTranscript: '',
     error: null,
+    audioError: null,
     modelName: LIVE_VOICE_MODEL,
     latencyMs: null,
     reconnectAttempt: 0,
     maxReconnectAttempts: RECONNECT_DELAYS_MS.length,
+    resumptionStatus: 'none',
+    wsReadyState: 'CLOSED',
+    lastCloseCode: null,
+    lastCloseReason: null,
     pipeline: {
       mic: 'idle',
       ws: 'idle',
@@ -165,6 +190,31 @@ class GeminiLiveVoiceClient {
 
   constructor() {
     this.attachLifecycleListeners();
+  }
+
+  private formatWsReadyState(ws: WebSocket | null): string {
+    if (!ws) return 'CLOSED';
+    switch (ws.readyState) {
+      case WebSocket.CONNECTING:
+        return 'CONNECTING';
+      case WebSocket.OPEN:
+        return 'OPEN';
+      case WebSocket.CLOSING:
+        return 'CLOSING';
+      default:
+        return 'CLOSED';
+    }
+  }
+
+  private computeDisplayStatus(): LiveDisplayStatus {
+    if (this.state.status === 'connecting') return 'Connecting';
+    if (this.state.status === 'reconnecting') return 'Reconnecting';
+    if (this.state.status === 'connected') {
+      if (this.state.isModelSpeaking) return 'AI Responding';
+      if (this.state.isMicActive && !this.state.isMuted) return 'Listening';
+      return 'Connected';
+    }
+    return 'Disconnected';
   }
 
   private attachLifecycleListeners() {
@@ -180,28 +230,71 @@ class GeminiLiveVoiceClient {
           .then(() => {
             if (this.audioCtx?.state === 'running') {
               this.state.speakerBlocked = false;
+              this.state.audioError = null;
               if (this.state.pipeline.speaker === 'warn') {
                 this.state.pipeline = { ...this.state.pipeline, speaker: 'ok' };
               }
               this.emitState();
             }
           })
-          .catch(() => {});
+          .catch((err) => {
+            this.state.audioError = err?.message || 'Could not resume AudioContext.';
+            console.warn('[PlantMitra Live] Audio resume warning:', err);
+          });
       }
     };
 
     document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        // Tell Gemini Live the current user audio segment paused while Android Chrome freezes the tab
+        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSessionReady && !this.state.isMuted) {
+          this.sendAudioStreamEnd();
+        }
+        return;
+      }
+
       if (document.visibilityState === 'visible') {
         resumeAudioIfNeeded();
-        if (
-          !this.manualDisconnect &&
-          this.lastOptions &&
-          this.state.status === 'error' &&
-          !this.fatalErrorReceived
-        ) {
+        if (this.manualDisconnect || !this.lastOptions || this.fatalErrorReceived) return;
+
+        if (this.state.status === 'connected' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          // Probe for stale half-open TCP sockets after MIUI/Android background sleep
+          const probeSentAt = Date.now();
+          try {
+            this.ws.send(JSON.stringify({ type: 'ping' }));
+            if (this.stalePingTimer !== null) window.clearTimeout(this.stalePingTimer);
+            this.stalePingTimer = window.setTimeout(() => {
+              this.stalePingTimer = null;
+              if (
+                !this.manualDisconnect &&
+                this.state.status === 'connected' &&
+                this.lastPongAt < probeSentAt
+              ) {
+                console.warn('[PlantMitra Live] Stale WebSocket detected after tab resume — reconnecting with session handle.');
+                this.scheduleReconnect(
+                  this.connectionGeneration,
+                  200,
+                  'Resuming interrupted voice session...'
+                );
+              }
+            }, 4000);
+          } catch {
+            this.scheduleReconnect(this.connectionGeneration, 200, 'Resuming interrupted voice session...');
+          }
+        } else if (this.state.status === 'error') {
           this.scheduleReconnect(this.connectionGeneration, 300, 'Resuming live voice connection...');
         }
       }
+    });
+
+    window.addEventListener('offline', () => {
+      if (this.manualDisconnect || !this.lastOptions) return;
+      console.warn('[PlantMitra Live] Browser went offline.');
+      this.clearTimers();
+      this.state.error = 'Mobile network offline — waiting for signal to resume...';
+      this.state.status = 'reconnecting';
+      this.setPipeline({ ws: 'warn', ai: 'idle' });
+      this.emitState();
     });
 
     window.addEventListener('online', () => {
@@ -211,8 +304,10 @@ class GeminiLiveVoiceClient {
         !this.fatalErrorReceived &&
         (this.state.status === 'reconnecting' || this.state.status === 'error')
       ) {
+        console.log('[PlantMitra Live] Network restored — reconnecting with session resumption.');
         this.clearTimers();
-        this.scheduleReconnect(this.connectionGeneration, 150, 'Network restored. Reconnecting...');
+        this.state.reconnectAttempt = 0;
+        this.scheduleReconnect(this.connectionGeneration, 200, 'Network restored. Resuming voice session...');
       }
     });
 
@@ -222,6 +317,8 @@ class GeminiLiveVoiceClient {
   public getState(): LiveVoiceState {
     return {
       ...this.state,
+      displayStatus: this.computeDisplayStatus(),
+      wsReadyState: this.formatWsReadyState(this.ws),
       pipeline: { ...this.state.pipeline },
     };
   }
@@ -282,20 +379,26 @@ class GeminiLiveVoiceClient {
     }
   }
 
+  public sendAudioStreamEnd() {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSessionReady) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'audio_stream_end' }));
+      } catch (_) {}
+    }
+  }
+
   public setMuted(muted: boolean) {
     this.state.isMuted = muted;
     if (muted) {
       this.state.micLevel = 0;
-      if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isSessionReady) {
-        try {
-          this.ws.send(JSON.stringify({ type: 'audio_stream_end' }));
-        } catch (_) {}
-      }
+      this.sendAudioStreamEnd();
     }
     this.emitState();
   }
 
   private emitState() {
+    this.state.displayStatus = this.computeDisplayStatus();
+    this.state.wsReadyState = this.formatWsReadyState(this.ws);
     this.callbacks.onStateChange?.(this.getState());
   }
 
@@ -307,6 +410,10 @@ class GeminiLiveVoiceClient {
     if (this.heartbeatTimer !== null) {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.stalePingTimer !== null) {
+      window.clearTimeout(this.stalePingTimer);
+      this.stalePingTimer = null;
     }
   }
 
@@ -435,77 +542,112 @@ class GeminiLiveVoiceClient {
     if (this.mediaStream && this.mediaStream.getAudioTracks().some((t) => t.readyState === 'live')) {
       return this.mediaStream;
     }
-
-    if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
-      this.state.micPermission = 'unsupported';
-      this.setPipeline({ mic: 'error' });
-      throw new Error('Mobile microphone requires an HTTPS secure link. Open the https:// app URL in Chrome or Safari.');
+    // Single-flight lock prevents duplicate getUserMedia() prompts/streams on rapid mobile double-taps
+    if (this.pendingMicPromise) {
+      return this.pendingMicPromise;
     }
 
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-      this.state.micPermission = 'unsupported';
-      this.setPipeline({ mic: 'error' });
-      if (isEmbeddedWebView()) {
-        throw new Error(
-          'In-app browser detected (WhatsApp/Instagram/etc.). Tap the 3-dot menu and choose "Open in Chrome" or "Open in Safari" for voice.'
-        );
+    const acquire = async (): Promise<MediaStream> => {
+      if (!window.isSecureContext && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1') {
+        this.state.micPermission = 'unsupported';
+        this.state.audioError = 'HTTPS required for mobile microphone.';
+        this.setPipeline({ mic: 'error' });
+        throw new Error('Mobile microphone requires an HTTPS secure link. Open the https:// app URL in Chrome or Safari.');
       }
-      throw new Error('Microphone API is unavailable in this browser. Open in Chrome or Safari, or type your question below.');
-    }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      });
-      this.mediaStream = stream;
-      this.state.micPermission = 'granted';
-      return stream;
-    } catch (err: any) {
-      const name = err?.name || '';
-      // Some budget Android devices (e.g. Redmi/MIUI) reject strict constraint objects
-      if (name === 'OverconstrainedError' || name === 'TypeError') {
-        try {
-          const fallbackStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          this.mediaStream = fallbackStream;
-          this.state.micPermission = 'granted';
-          return fallbackStream;
-        } catch (fallbackErr: any) {
-          err = fallbackErr;
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        this.state.micPermission = 'unsupported';
+        this.state.audioError = 'getUserMedia API unavailable.';
+        this.setPipeline({ mic: 'error' });
+        if (isEmbeddedWebView()) {
+          throw new Error(
+            'In-app browser detected (WhatsApp/Instagram/etc.). Tap the 3-dot menu and choose "Open in Chrome" or "Open in Safari" for voice.'
+          );
         }
+        throw new Error('Microphone API is unavailable in this browser. Open in Chrome or Safari, or type your question below.');
       }
 
-      const finalName = err?.name || '';
-      if (finalName === 'NotAllowedError' || finalName === 'PermissionDeniedError') {
-        this.state.micPermission = 'denied';
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+        this.mediaStream = stream;
+        this.state.micPermission = 'granted';
+        this.state.audioError = null;
+        return stream;
+      } catch (err: any) {
+        const name = err?.name || '';
+        // Some Android devices (e.g. Redmi/MIUI) reject strict constraint objects
+        if (name === 'OverconstrainedError' || name === 'TypeError') {
+          try {
+            const fallbackStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            this.mediaStream = fallbackStream;
+            this.state.micPermission = 'granted';
+            this.state.audioError = null;
+            return fallbackStream;
+          } catch (fallbackErr: any) {
+            err = fallbackErr;
+          }
+        }
+
+        const finalName = err?.name || '';
+        this.state.audioError = `${finalName || 'MicError'}: ${err?.message || 'Microphone access failed'}`;
+        console.error('[PlantMitra Live] Microphone error:', this.state.audioError);
+
+        if (finalName === 'NotAllowedError' || finalName === 'PermissionDeniedError') {
+          this.state.micPermission = 'denied';
+          this.setPipeline({ mic: 'error' });
+          throw new Error(
+            'Microphone permission blocked. Tap the lock/site icon next to the URL, allow Microphone, and tap Start Live Voice again.'
+          );
+        }
+        if (finalName === 'NotFoundError' || finalName === 'DevicesNotFoundError') {
+          this.setPipeline({ mic: 'error' });
+          throw new Error('No microphone detected on this device. Connect a mic or headset and try again.');
+        }
+        if (finalName === 'NotReadableError' || finalName === 'TrackStartError') {
+          this.setPipeline({ mic: 'error' });
+          throw new Error('Microphone is busy in another app or call. Close other apps and try again.');
+        }
         this.setPipeline({ mic: 'error' });
-        throw new Error(
-          'Microphone permission blocked. Tap the lock/site icon next to the URL, allow Microphone, and tap Start Live Voice again.'
-        );
+        throw new Error(err?.message || 'Unable to access microphone.');
       }
-      if (finalName === 'NotFoundError' || finalName === 'DevicesNotFoundError') {
-        this.setPipeline({ mic: 'error' });
-        throw new Error('No microphone detected on this device. Connect a mic or headset and try again.');
-      }
-      if (finalName === 'NotReadableError' || finalName === 'TrackStartError') {
-        this.setPipeline({ mic: 'error' });
-        throw new Error('Microphone is busy in another app or call. Close other apps and try again.');
-      }
-      this.setPipeline({ mic: 'error' });
-      throw new Error(err?.message || 'Unable to access microphone.');
-    }
+    };
+
+    this.pendingMicPromise = acquire().finally(() => {
+      this.pendingMicPromise = null;
+    });
+    return this.pendingMicPromise;
   }
 
-  public async connect(options: LiveConnectOptions): Promise<boolean> {
+  public async connect(options: LiveConnectOptions, preserveSessionHandle = false): Promise<boolean> {
+    // Prevent duplicate concurrent WebSocket/mic creation when tapping rapidly on Android Chrome
+    const sameConfig =
+      this.lastOptions &&
+      this.lastOptions.language === options.language &&
+      this.lastOptions.voiceName === options.voiceName &&
+      this.lastOptions.outputMode === options.outputMode;
+    if (this.isConnecting && sameConfig) {
+      console.log('[PlantMitra Live] Ignoring duplicate connect() while handshake is already in progress.');
+      return false;
+    }
+
+    if (!preserveSessionHandle) {
+      this.latestSessionHandle = null;
+      this.state.resumptionStatus = 'none';
+    }
+
     this.closeSocketOnly();
     this.clearTimers();
     this.clearPlaybackQueue();
 
     const gen = ++this.connectionGeneration;
+    this.isConnecting = true;
     this.manualDisconnect = false;
     this.fatalErrorReceived = false;
     this.goAwayPending = false;
@@ -523,6 +665,7 @@ class GeminiLiveVoiceClient {
       liveUserTranscript: '',
       liveModelTranscript: '',
       error: null,
+      audioError: null,
       modelName: LIVE_VOICE_MODEL,
       latencyMs: null,
       reconnectAttempt: 0,
@@ -564,12 +707,16 @@ class GeminiLiveVoiceClient {
       this.state.error = err?.message || 'Unable to start Gemini Live session.';
       this.emitState();
       return false;
+    } finally {
+      if (gen === this.connectionGeneration) {
+        this.isConnecting = false;
+      }
     }
   }
 
   public async reconnectNow(): Promise<boolean> {
     if (!this.lastOptions) return false;
-    return this.connect(this.lastOptions);
+    return this.connect(this.lastOptions, Boolean(this.latestSessionHandle));
   }
 
   private openWebSocket(options: LiveConnectOptions, gen: number): Promise<boolean> {
@@ -630,7 +777,11 @@ class GeminiLiveVoiceClient {
           settle(false);
           return;
         }
+        console.log('[PlantMitra Live] WebSocket Connected:', wsUrl, '| readyState:', this.formatWsReadyState(ws));
         this.setPipeline({ ws: 'ok', ai: 'pending' });
+        if (this.latestSessionHandle) {
+          this.state.resumptionStatus = 'resuming';
+        }
         this.emitState();
         this.startHeartbeat(ws, gen);
         ws.send(
@@ -640,6 +791,7 @@ class GeminiLiveVoiceClient {
             audioOutputMode: options.outputMode || 'speaker',
             language: options.language || 'auto',
             equipmentContext: options.equipmentContext || null,
+            resumeHandle: this.latestSessionHandle || undefined,
           })
         );
       };
@@ -649,10 +801,39 @@ class GeminiLiveVoiceClient {
         try {
           const msg = JSON.parse(event.data);
 
-          if (msg.type === 'pong') return;
+          if (msg.type === 'pong') {
+            this.lastPongAt = Date.now();
+            if (this.stalePingTimer !== null) {
+              window.clearTimeout(this.stalePingTimer);
+              this.stalePingTimer = null;
+            }
+            return;
+          }
+
+          // Log meaningful Gemini Live control events without flooding the console on every PCM audio frame
+          if (msg.type !== 'audio' && msg.type !== 'input_transcript' && msg.type !== 'output_transcript') {
+            console.log('[PlantMitra Live] Gemini Message Received:', msg.type);
+          }
 
           if (msg.type === 'ws_connected') {
             this.setPipeline({ ws: 'ok', ai: 'pending' });
+            this.emitState();
+            return;
+          }
+
+          if (msg.type === 'session_resumption') {
+            if (msg.resumable && msg.handle) {
+              this.latestSessionHandle = msg.handle;
+              this.state.resumptionStatus = 'active';
+              this.emitState();
+            }
+            return;
+          }
+
+          if (msg.type === 'session_resumption_reset') {
+            console.warn('[PlantMitra Live] Session resumption handle expired; starting fresh session:', msg.reason);
+            this.latestSessionHandle = null;
+            this.state.resumptionStatus = 'failed';
             this.emitState();
             return;
           }
@@ -661,10 +842,17 @@ class GeminiLiveVoiceClient {
             window.clearTimeout(handshakeTimeout);
             this.isSessionReady = true;
             this.goAwayPending = false;
+            this.lastPongAt = Date.now();
             this.state.status = 'connected';
             this.state.modelName = msg.model || LIVE_VOICE_MODEL;
             this.state.reconnectAttempt = 0;
             this.state.error = null;
+            if (msg.resumed) {
+              this.state.resumptionStatus = 'resumed';
+              console.log('[PlantMitra Live] Session resumed seamlessly from previous handle.');
+            } else if (this.state.resumptionStatus === 'resuming') {
+              this.state.resumptionStatus = 'failed';
+            }
             this.setPipeline({
               ws: 'ok',
               ai: 'ok',
@@ -753,8 +941,9 @@ class GeminiLiveVoiceClient {
         }
       };
 
-      ws.onerror = () => {
+      ws.onerror = (error) => {
         if (gen !== this.connectionGeneration || this.manualDisconnect) return;
+        console.error('[PlantMitra Live] WebSocket Error:', error);
         window.clearTimeout(handshakeTimeout);
         this.setPipeline({ ws: 'error' });
         if (!this.state.error) {
@@ -764,7 +953,7 @@ class GeminiLiveVoiceClient {
         settle(false);
       };
 
-      ws.onclose = (ev) => {
+      ws.onclose = (event) => {
         window.clearTimeout(handshakeTimeout);
         if (this.heartbeatTimer !== null) {
           window.clearInterval(this.heartbeatTimer);
@@ -776,21 +965,65 @@ class GeminiLiveVoiceClient {
         }
 
         if (gen !== this.connectionGeneration || this.manualDisconnect) {
+          console.log(
+            '[PlantMitra Live] WebSocket Closed (clean/manual):',
+            event.code,
+            event.reason || '(no reason)',
+            'wasClean:',
+            event.wasClean
+          );
           settle(false);
           return;
         }
 
-        const isCleanClose = ev.code === 1000 && !this.goAwayPending;
-        if (!isCleanClose && !this.fatalErrorReceived && this.lastOptions) {
+        console.error(
+          '[PlantMitra Live] WebSocket Closed:',
+          event.code,
+          event.reason || '(no reason)',
+          'wasClean:',
+          event.wasClean,
+          'readyState:',
+          this.formatWsReadyState(ws),
+          'resumption:',
+          this.state.resumptionStatus
+        );
+
+        this.state.lastCloseCode = event.code;
+        this.state.lastCloseReason = event.reason || null;
+
+        const isCleanClose = event.code === 1000 && event.wasClean && !this.goAwayPending;
+        const isFatalCloseCode = event.code === 1007 || event.code === 1008 || event.code === 1003;
+        const closeDetail =
+          event.code === 1006
+            ? 'Network interrupted or secure socket dropped (1006).'
+            : event.code === 1008
+            ? 'Server rejected connection (1008 — check API key or origin).'
+            : event.code === 4000
+            ? 'Connection handshake timed out (4000).'
+            : event.reason
+            ? `${event.reason} (code ${event.code})`
+            : `Connection closed (code ${event.code}).`;
+
+        if (isFatalCloseCode) {
+          this.fatalErrorReceived = true;
+          this.state.error = closeDetail;
+          this.state.status = 'error';
+          this.setPipeline({ ws: 'error' });
+        } else if (!isCleanClose && !this.fatalErrorReceived && this.lastOptions) {
           const attemptIdx = this.state.reconnectAttempt;
           if (attemptIdx < RECONNECT_DELAYS_MS.length) {
-            const delay = RECONNECT_DELAYS_MS[attemptIdx];
-            this.scheduleReconnect(gen, delay, `Connection lost (code ${ev.code}). Reconnecting...`);
+            // Controlled exponential backoff with small jitter to prevent mobile reconnect storms
+            const baseDelay = RECONNECT_DELAYS_MS[attemptIdx];
+            const jitter = Math.floor(Math.random() * 400);
+            this.scheduleReconnect(
+              gen,
+              baseDelay + jitter,
+              `${closeDetail} Reconnecting (${attemptIdx + 1}/${RECONNECT_DELAYS_MS.length})...`
+            );
             settle(false);
             return;
           }
-          this.state.error =
-            this.state.error || 'Connection dropped on mobile network. Check signal and tap Reconnect.';
+          this.state.error = `${closeDetail} Tap Reconnect after checking your signal.`;
           this.state.status = 'error';
           this.setPipeline({ ws: 'error' });
         } else if (this.fatalErrorReceived) {
@@ -973,7 +1206,13 @@ class GeminiLiveVoiceClient {
   }
 
   private int16ToBase64(pcm: Int16Array): string {
-    const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+    // Explicitly encode little-endian 16-bit PCM mono bytes regardless of host endianness
+    const buffer = new ArrayBuffer(pcm.length * 2);
+    const view = new DataView(buffer);
+    for (let i = 0; i < pcm.length; i++) {
+      view.setInt16(i * 2, pcm[i], true);
+    }
+    const bytes = new Uint8Array(buffer);
     let binary = '';
     const chunkSize = 0x8000;
     for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -985,12 +1224,19 @@ class GeminiLiveVoiceClient {
   private base64ToInt16(base64: string): Int16Array {
     const binary = atob(base64);
     const byteLen = binary.length;
-    const buffer = new ArrayBuffer(byteLen);
-    const view = new Uint8Array(buffer);
-    for (let i = 0; i < byteLen; i++) {
-      view[i] = binary.charCodeAt(i);
+    const sampleCount = Math.floor(byteLen / 2);
+    if (sampleCount <= 0) return new Int16Array(0);
+    const buffer = new ArrayBuffer(sampleCount * 2);
+    const bytes = new Uint8Array(buffer);
+    for (let i = 0; i < sampleCount * 2; i++) {
+      bytes[i] = binary.charCodeAt(i);
     }
-    return new Int16Array(buffer);
+    const view = new DataView(buffer);
+    const out = new Int16Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      out[i] = view.getInt16(i * 2, true);
+    }
+    return out;
   }
 
   private enqueuePcm24kAudio(base64Pcm: string) {
@@ -1269,8 +1515,10 @@ class GeminiLiveVoiceClient {
 
   public disconnect() {
     this.connectionGeneration++;
+    this.isConnecting = false;
     this.manualDisconnect = true;
     this.goAwayPending = false;
+    this.latestSessionHandle = null;
     this.clearTimers();
     this.clearPlaybackQueue();
     this.cleanupMic(true);
@@ -1282,6 +1530,7 @@ class GeminiLiveVoiceClient {
     this.state.isMuted = false;
     this.state.speakerBlocked = false;
     this.state.reconnectAttempt = 0;
+    this.state.resumptionStatus = 'none';
     this.state.liveUserTranscript = '';
     this.state.liveModelTranscript = '';
     this.setPipeline({ mic: 'idle', ws: 'idle', ai: 'idle', speaker: 'idle' });

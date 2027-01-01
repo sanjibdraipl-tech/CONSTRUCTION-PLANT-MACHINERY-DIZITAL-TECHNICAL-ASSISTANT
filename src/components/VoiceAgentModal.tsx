@@ -455,18 +455,20 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 </h2>
                 <span
                   className={`rounded-md border px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap ${
-                    isLiveConnected
+                    liveState.displayStatus === 'Listening'
                       ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                      : isLiveReconnecting
+                      : liveState.displayStatus === 'AI Responding'
+                      ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                      : liveState.displayStatus === 'Connected'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                      : liveState.displayStatus === 'Connecting' || liveState.displayStatus === 'Reconnecting'
                       ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                       : 'bg-slate-800 border-slate-700 text-slate-300'
                   }`}
                 >
-                  {isLiveConnected
-                    ? 'Live'
-                    : isLiveReconnecting
-                    ? `Retry ${liveState.reconnectAttempt}/${liveState.maxReconnectAttempts}`
-                    : LIVE_VOICE_MODEL}
+                  {liveState.displayStatus === 'Reconnecting'
+                    ? `Reconnecting (${liveState.reconnectAttempt}/${liveState.maxReconnectAttempts})`
+                    : liveState.displayStatus}
                 </span>
               </div>
               <p className="hidden sm:block text-[11px] text-slate-400 truncate">
@@ -755,6 +757,22 @@ export const VoiceAgentModal: React.FC<VoiceAgentModalProps> = ({
                 <Volume2 className="h-3.5 w-3.5" />
                 <span>Test Speaker Output</span>
               </button>
+            </div>
+
+            {/* Compact Voice & Socket Diagnostics (inside Settings drawer only) */}
+            <div className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-[10px] font-mono text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span>Status: <strong className="text-slate-200">{liveState.displayStatus}</strong></span>
+              <span>WS: <strong className="text-slate-200">{liveState.wsReadyState}</strong></span>
+              <span>Resumption: <strong className="text-slate-200">{liveState.resumptionStatus}</strong></span>
+              {liveState.lastCloseCode !== null && (
+                <span>
+                  Last Close: <strong className="text-amber-300">{liveState.lastCloseCode}</strong>
+                  {liveState.lastCloseReason ? ` (${liveState.lastCloseReason})` : ''}
+                </span>
+              )}
+              {liveState.audioError && (
+                <span className="text-red-300">Audio: {liveState.audioError}</span>
+              )}
             </div>
           </div>
         )}

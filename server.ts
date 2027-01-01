@@ -1181,14 +1181,24 @@ async function startServer() {
       voiceName: string,
       audioOutputMode: string,
       equipmentContext?: any,
-      language: string = initialLanguage
+      language: string = initialLanguage,
+      resumeHandle?: string,
+      isResumeFallback = false
     ) => {
-      if (sessionPromise || isClosed || !liveAi) return;
+      if ((sessionPromise && !isResumeFallback) || isClosed || !liveAi) return;
 
       const allowedVoices = ['Fenrir', 'Puck', 'Charon', 'Kore', 'Zephyr'];
       const safeVoice = allowedVoices.includes(voiceName) ? voiceName : 'Fenrir';
       const safeLang =
         language === 'bn-IN' || language === 'hi-IN' || language === 'en-IN' ? language : 'auto';
+      const cleanHandle =
+        !isResumeFallback && typeof resumeHandle === 'string' && resumeHandle.trim().length > 0
+          ? resumeHandle.trim()
+          : undefined;
+
+      console.log(
+        `[PlantMitra Live] Connecting ${LIVE_VOICE_MODEL} (voice=${safeVoice}, lang=${safeLang}, mode=${audioOutputMode}, resume=${Boolean(cleanHandle)})`
+      );
 
       let readySent = false;
       const setupTimeout = setTimeout(() => {
@@ -1216,6 +1226,7 @@ async function startServer() {
           voiceName: safeVoice,
           audioOutputMode,
           language: safeLang,
+          resumed: Boolean(cleanHandle),
         });
         flushPendingInputs();
       };
@@ -1232,6 +1243,8 @@ async function startServer() {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+            // Enable session resumption so mobile reconnects preserve full conversation context
+            sessionResumption: cleanHandle ? { handle: cleanHandle } : {},
             systemInstruction: buildPlantMitraLiveInstruction(equipmentContext, audioOutputMode, safeLang),
           },
           callbacks: {
@@ -1244,6 +1257,15 @@ async function startServer() {
               if (message.setupComplete) {
                 emitReady();
                 return;
+              }
+
+              if (message.sessionResumptionUpdate) {
+                const upd = message.sessionResumptionUpdate;
+                sendJson({
+                  type: 'session_resumption',
+                  handle: upd.newHandle || null,
+                  resumable: Boolean(upd.resumable),
+                });
               }
 
               if (message.goAway) {
@@ -1329,6 +1351,14 @@ async function startServer() {
         .catch((err: any) => {
           clearTimeout(setupTimeout);
           const errMsg = err?.message || 'Failed to connect to Gemini Live';
+          // If an old session resumption handle expired, automatically open a fresh session once
+          if (cleanHandle && !isResumeFallback && !isClosed && /handle|resum|expired|not found|invalid/i.test(errMsg)) {
+            console.warn('[PlantMitra Live] Resume handle rejected, starting fresh session:', errMsg);
+            sendJson({ type: 'session_resumption_reset', reason: errMsg });
+            sessionPromise = null;
+            connectLiveSession(voiceName, audioOutputMode, equipmentContext, safeLang, undefined, true);
+            return null as unknown as LiveSession;
+          }
           console.error('[PlantMitra Live] Failed to open Gemini Live session:', errMsg);
           if (!isClosed) {
             sendJson({
@@ -1367,7 +1397,8 @@ async function startServer() {
             msg.voiceName || initialVoice,
             msg.audioOutputMode || initialOutputMode,
             msg.equipmentContext,
-            msg.language || initialLanguage
+            msg.language || initialLanguage,
+            msg.resumeHandle
           );
           return;
         }
