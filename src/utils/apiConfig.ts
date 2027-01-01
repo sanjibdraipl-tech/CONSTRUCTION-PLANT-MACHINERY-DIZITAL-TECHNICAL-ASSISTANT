@@ -27,16 +27,29 @@ function getEnv(key: string): string {
   return (env[key] || '').trim();
 }
 
+function deriveApiBaseFromWsUrl(rawWs: string): string {
+  if (!rawWs) return '';
+  try {
+    const parsedWs = new URL(rawWs);
+    const httpProto = parsedWs.protocol === 'wss:' || parsedWs.protocol === 'https:' ? 'https:' : 'http:';
+    return `${httpProto}//${parsedWs.host}`;
+  } catch {
+    return '';
+  }
+}
+
 export function getApiBaseUrl(): string {
   const configured = getEnv('VITE_API_BASE_URL').replace(/\/+$/, '');
-  if (!configured) return '';
+  const rawWs = getEnv('VITE_LIVE_WS_URL').replace(/\/+$/, '');
+  const candidate = configured || deriveApiBaseFromWsUrl(rawWs);
+  if (!candidate) return '';
 
   if (typeof window !== 'undefined') {
     try {
-      const parsed = new URL(configured);
+      const parsed = new URL(candidate);
       // Prevent accidental localhost backend URLs from shipping in a production HTTPS site
       if (!isLocalHostname(window.location.hostname) && isLocalHostname(parsed.hostname)) {
-        console.error('[PlantMitra] Ignoring localhost VITE_API_BASE_URL in production build.');
+        console.error('[PlantMitra] Ignoring localhost backend URL in production build.');
         return '';
       }
       // Enforce HTTPS when the frontend is served over HTTPS
@@ -45,12 +58,12 @@ export function getApiBaseUrl(): string {
       }
       return parsed.toString().replace(/\/+$/, '');
     } catch {
-      console.error('[PlantMitra] Invalid VITE_API_BASE_URL configured.');
+      console.error('[PlantMitra] Invalid VITE_API_BASE_URL / VITE_LIVE_WS_URL configured.');
       return '';
     }
   }
 
-  return configured;
+  return candidate;
 }
 
 export function apiUrl(path: string): string {
@@ -66,7 +79,7 @@ export function resolveLiveEndpoints(): ResolvedLiveEndpoints {
   if (typeof window === 'undefined') {
     const ws = rawWs || '/api/live';
     return {
-      apiBase: rawApi,
+      apiBase: rawApi || deriveApiBaseFromWsUrl(rawWs),
       wsBase: ws,
       wsTargetLabel: ws,
       isCrossOrigin: Boolean(rawApi || rawWs),
@@ -87,7 +100,7 @@ export function resolveLiveEndpoints(): ResolvedLiveEndpoints {
       const parsedApi = new URL(rawApi);
       if (!pageIsLocal && isLocalHostname(parsedApi.hostname)) {
         configError =
-          'Invalid production configuration: VITE_API_BASE_URL points to localhost. Set it to your deployed HTTPS backend URL (Render/Railway) in Netlify and redeploy.';
+          'Invalid production configuration: VITE_API_BASE_URL points to localhost. Set it to your deployed HTTPS backend URL (Cloud Run / Render / Railway) in Netlify and redeploy.';
       } else {
         if (pageIsHttps && parsedApi.protocol === 'http:' && !isLocalHostname(parsedApi.hostname)) {
           parsedApi.protocol = 'https:';
@@ -95,7 +108,7 @@ export function resolveLiveEndpoints(): ResolvedLiveEndpoints {
         apiBase = parsedApi.toString().replace(/\/+$/, '');
       }
     } catch {
-      configError = 'Invalid VITE_API_BASE_URL format. Use https://your-backend.onrender.com (no trailing slash).';
+      configError = 'Invalid VITE_API_BASE_URL format. Use https://your-backend.run.app (no trailing slash).';
     }
   }
 
@@ -104,15 +117,20 @@ export function resolveLiveEndpoints(): ResolvedLiveEndpoints {
       const parsedWs = new URL(rawWs);
       if (!pageIsLocal && isLocalHostname(parsedWs.hostname)) {
         configError =
-          'Invalid production configuration: VITE_LIVE_WS_URL points to localhost. Set it to wss://your-backend.onrender.com/api/live in Netlify and redeploy.';
+          'Invalid production configuration: VITE_LIVE_WS_URL points to localhost. Set it to wss://your-backend.run.app/api/live in Netlify and redeploy.';
       } else {
         if (pageIsHttps && parsedWs.protocol === 'ws:' && !isLocalHostname(parsedWs.hostname)) {
           parsedWs.protocol = 'wss:';
         }
         wsBase = parsedWs.toString().replace(/\/+$/, '');
+        // If only VITE_LIVE_WS_URL was set, derive the matching HTTPS apiBase so /api/live/auth hits the backend
+        if (!apiBase && !configError) {
+          const derivedProto = parsedWs.protocol === 'wss:' ? 'https:' : 'http:';
+          apiBase = `${derivedProto}//${parsedWs.host}`;
+        }
       }
     } catch {
-      configError = 'Invalid VITE_LIVE_WS_URL format. Use wss://your-backend.onrender.com/api/live.';
+      configError = 'Invalid VITE_LIVE_WS_URL format. Use wss://your-backend.run.app/api/live.';
     }
   } else if (apiBase) {
     const parsedApi = new URL(apiBase);

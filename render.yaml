@@ -3,9 +3,9 @@ services:
     name: plantmitra-live-backend
     runtime: node
     plan: starter
-    buildCommand: npm ci && npm run build:backend
+    buildCommand: (test -f package-lock.json && npm ci || npm install) && npm run build:backend
     startCommand: npm run start:backend
-    healthCheckPath: /api/health
+    healthCheckPath: /health
     autoDeploy: true
     envVars:
       - key: NODE_ENV

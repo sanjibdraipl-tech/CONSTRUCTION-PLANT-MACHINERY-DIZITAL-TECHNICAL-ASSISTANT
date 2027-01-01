@@ -1083,9 +1083,11 @@ async function startServer() {
   }
   const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`[PlantMitra Server] Control Desk running on http://0.0.0.0:${PORT}`);
-    console.log(`[PlantMitra Server] Mode: ${isProd ? "Production" : "Development"}`);
     console.log(
-      `[PlantMitra Server] Gemini AI: ${ai && liveAi ? `ENABLED (text: ${TEXT_REASONING_MODEL}, live: ${LIVE_VOICE_MODEL} v1beta, tts: ${TTS_MODEL})` : "NO API KEY SET"}`
+      `[PlantMitra Server] Mode: ${isProd ? "Production" : "Development"} | BACKEND_ONLY=${process.env.BACKEND_ONLY === "true"} | ALLOWED_ORIGINS=${ALLOWED_ORIGINS.length}`
+    );
+    console.log(
+      `[PlantMitra Server] Gemini AI: ${liveAi ? `ENABLED (text: ${TEXT_REASONING_MODEL}, live: ${LIVE_VOICE_MODEL} v1beta, tts: ${TTS_MODEL})` : "NO API KEY SET"}`
     );
   });
   const liveWss = new WebSocketServer({

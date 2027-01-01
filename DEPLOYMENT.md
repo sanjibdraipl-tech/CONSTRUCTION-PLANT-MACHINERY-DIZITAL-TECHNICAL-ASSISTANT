@@ -8,18 +8,44 @@ PlantMitra uses a **Node.js + Express + `ws` backend (`server.ts`)** for:
 - `POST /api/diagnose` — Machinery diagnostic analysis via **`gemini-4-hydrogen`**
 - `POST /api/voice/speak` — Unary WAV TTS via **`gemini-3.8-flash-lite-tts` (`v1beta`)**
 
-Because **Netlify static hosting cannot run persistent WebSocket servers**, deploy `server.ts` on **Render** or **Railway**, then connect your Netlify frontend via `VITE_API_BASE_URL`.
+Because **Netlify static hosting cannot run persistent WebSocket servers**, deploy `server.ts` on **Google Cloud Run** (recommended via `Dockerfile`), **Render**, or **Railway**, then connect your Netlify frontend via `VITE_API_BASE_URL` and `VITE_LIVE_WS_URL`.
 
 ---
 
-## 1. Deploy the Backend on Render (Recommended)
+## Option A. Deploy Standalone Backend on Google Cloud Run (`Dockerfile`)
+
+Run this from the repository root with the Google Cloud CLI authenticated (`gcloud auth login`):
+
+```bash
+gcloud run deploy plantmitra-backend \
+  --source . \
+  --region asia-east1 \
+  --allow-unauthenticated \
+  --port 8080 \
+  --timeout 3600 \
+  --session-affinity \
+  --no-use-http2 \
+  --set-env-vars "NODE_ENV=production,BACKEND_ONLY=true,ALLOWED_ORIGINS=https://your-site.netlify.app" \
+  --set-secrets "GEMINI_VOICE_API_KEY=GEMINI_VOICE_API_KEY:latest,LIVE_SESSION_SECRET=LIVE_SESSION_SECRET:latest"
+```
+
+*(If you don't use Secret Manager yet, pass `GEMINI_VOICE_API_KEY` and `LIVE_SESSION_SECRET` directly in the Cloud Run Console under **Edit & Deploy New Revision → Variables & Secrets** — never commit real keys.)*
+
+Note:
+- `--no-use-http2` keeps HTTP/1.1 active so WebSocket `Upgrade` on `/api/live` succeeds.
+- `--timeout 3600` prevents Cloud Run from cutting long-lived Gemini Live voice sessions after 5 minutes.
+- `GET /` returns `PlantMitra Backend Running` (HTTP 200) and `GET /health` returns `{ "status": "ok", "service": "plantmitra-backend", "websocket": "/api/live" }`.
+
+---
+
+## Option B. Deploy the Backend on Render
 
 1. Push this repository to GitHub/GitLab.
 2. In Render, click **New → Blueprint** (uses `render.yaml`) or **New → Web Service**:
    - **Runtime:** Node
-   - **Build Command:** `npm ci && npm run build:backend`
+   - **Build Command:** `npm install && npm run build:backend` *(or `npm ci` once a `package-lock.json` is committed)*
    - **Start Command:** `npm run start:backend`
-   - **Health Check Path:** `/api/health`
+   - **Health Check Path:** `/health`
 3. Add these **Environment Variables** in Render:
    - `GEMINI_API_KEY` = your Gemini API key *(server-side only)*
    - `GEMINI_VOICE_API_KEY` = *(optional)* dedicated voice key; falls back to `GEMINI_API_KEY`
@@ -28,7 +54,7 @@ Because **Netlify static hosting cannot run persistent WebSocket servers**, depl
 4. Deploy and note your Render HTTPS URL, e.g.:
    `https://plantmitra-live-backend.onrender.com`
 
-### Alternative: Deploy the Backend on Railway
+### Option C. Deploy the Backend on Railway
 
 1. In Railway, click **New Project → Deploy from GitHub repo** (automatically reads `railway.json`).
 2. Add the same environment variables (`GEMINI_API_KEY`, optional `GEMINI_VOICE_API_KEY`, `ALLOWED_ORIGINS`, `LIVE_SESSION_SECRET`).
@@ -41,28 +67,30 @@ Because **Netlify static hosting cannot run persistent WebSocket servers**, depl
 > **Important:** Vite embeds `VITE_*` variables **at build time**. Changing them requires a fresh Netlify build/redeploy.
 
 1. Open your site in **Netlify → Site configuration → Environment variables**.
-2. Add:
-   - `VITE_API_BASE_URL` = `https://your-backend.onrender.com` *(no trailing slash; do NOT put any Gemini API key in Netlify)*
-   - *(Optional)* `VITE_LIVE_WS_URL` = `wss://your-backend.onrender.com/api/live` *(automatically derived from `VITE_API_BASE_URL` if omitted)*
+2. Add (replacing with your **actual** Cloud Run / Render / Railway backend URL):
+   - `VITE_API_BASE_URL` = `https://your-backend.run.app` *(no trailing slash; do NOT put any Gemini API key in Netlify)*
+   - `VITE_LIVE_WS_URL` = `wss://your-backend.run.app/api/live` *(automatically derived from `VITE_API_BASE_URL` if omitted)*
 3. Go to **Deploys → Trigger deploy → Clear cache and deploy site**.
 
 ---
 
 ## 3. Production Verification Checklist
 
-1. **Backend health:** Open `https://your-backend.onrender.com/api/health` in a browser. Confirm JSON shows `"status": "ok"`, `"geminiConfigured": true`, `"liveModel": "gemini-3.8-live"`, `"liveWebSocketPath": "/api/live"`.
-2. **Backend auth ticket:** Run:
+1. **Backend root:** Open `https://your-backend.run.app/` → HTTP `200` (`PlantMitra Backend Running`).
+2. **Backend health:** Open `https://your-backend.run.app/health` → HTTP `200` JSON `{"status":"ok","service":"plantmitra-backend","websocket":"/api/live"}`.
+3. **Backend API health:** Open `https://your-backend.run.app/api/health` → confirms `"liveModel": "gemini-3.8-live"`, `"voiceKeyConfigured": true`, `"liveWebSocketPath": "/api/live"`.
+4. **Backend auth ticket:** Run:
    ```bash
-   curl -X POST https://your-backend.onrender.com/api/live/auth
+   curl -X POST https://your-backend.run.app/api/live/auth
    ```
    Confirm HTTP `200` with `"ok": true`, `"authConfigured": true`, `"ticket": "..."` (no Gemini API key).
-3. **WebSocket origin & live audio:** On your Netlify site (`https://your-site.netlify.app`), open **PlantMitra Live Voice → Settings → Mobile Voice Diagnostics** and verify:
+5. **WebSocket origin & live audio:** On your Netlify site (`https://your-site.netlify.app`), open **PlantMitra Live Voice → Settings → Mobile Voice Diagnostics** and verify:
    - `Auth Status: valid`
-   - `WebSocket: OPEN (wss://your-backend.onrender.com/api/live)`
+   - `WebSocket: OPEN (wss://your-backend.run.app/api/live)`
    - `setupComplete: Yes`
    - `Audio Input: Active • 16kHz PCM16 mono`
    - `Audio Output: running (24kHz PCM16)`
-4. **Device matrix:**
+6. **Device matrix:**
    - HP laptop via Redmi hotspot
    - Redmi 10 Power (Android Chrome) on Wi-Fi
    - Redmi 10 Power (Android Chrome) on mobile data

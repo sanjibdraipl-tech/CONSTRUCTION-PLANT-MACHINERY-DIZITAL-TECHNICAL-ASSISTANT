@@ -518,8 +518,16 @@ class GeminiLiveVoiceClient {
       if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
         this.authTicket = null;
         this.authTicketExpiresAt = 0;
-        this.state.authStatus = 'missing_backend';
         const isNetlify = typeof window !== 'undefined' && /netlify\.app$/i.test(window.location.hostname);
+        if (apiBase) {
+          this.state.authStatus = 'failed';
+          return {
+            ok: false,
+            fatal: true,
+            error: `Configured backend (${apiBase}) returned HTTP ${res.status} (${contentType || 'non-JSON'}) on /api/live/auth. Confirm the latest backend revision is deployed and /health returns JSON.`,
+          };
+        }
+        this.state.authStatus = 'missing_backend';
         const msg = isNetlify
           ? 'Voice WebSocket backend (/api/live) is not hosted on this Netlify static site. Open the full-stack app URL or set VITE_API_BASE_URL to your Node backend server.'
           : `Voice backend endpoint (/api/live/auth) unavailable on ${window.location.host} (HTTP ${res.status}, ${contentType || 'non-JSON'}). This host cannot serve WebSocket voice.`;
