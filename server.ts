@@ -277,7 +277,17 @@ function verifyLiveSessionTicket(ticket: string): { valid: boolean; reason?: str
   }
 }
 
-// Health check endpoint
+// Root-level Cloud Run / Render / Railway health endpoint
+app.get('/health', (req: Request, res: Response) => {
+  applyAllowlistedCors(req, res);
+  res.status(200).json({
+    status: 'ok',
+    service: 'plantmitra-backend',
+    websocket: '/api/live',
+  });
+});
+
+// Detailed API health check endpoint
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
@@ -1219,24 +1229,38 @@ async function startServer() {
       }
     });
   } else {
-    // Serve static files from dist when built in full-stack mode; otherwise act as a standalone API + WSS backend
-    const distPath = path.resolve(__dirname, 'dist');
+    // Support both full-stack builds (dist/index.html) and standalone backend-only deployments (BACKEND_ONLY=true or no dist/).
+    const candidateDistPaths = [
+      path.resolve(__dirname, 'dist'),
+      path.resolve(__dirname, '..', 'dist'),
+    ];
+    const distPath = candidateDistPaths.find((p) => fs.existsSync(path.resolve(p, 'index.html'))) || candidateDistPaths[0];
     const indexHtmlPath = path.resolve(distPath, 'index.html');
-    if (fs.existsSync(indexHtmlPath)) {
+    const backendOnly = process.env.BACKEND_ONLY === 'true';
+    const hasFrontendBuild = !backendOnly && fs.existsSync(indexHtmlPath);
+
+    const sendBackendBanner = (_req: Request, res: Response) => {
+      res
+        .status(200)
+        .type('text/plain')
+        .send('PlantMitra Backend Running\nStatus: OK\nService: Gemini Live WebSocket Backend\n');
+    };
+
+    if (hasFrontendBuild) {
+      app.get('/', (req: Request, res: Response, next) => {
+        const accept = String(req.headers.accept || '');
+        // Return plain-text backend status for non-browser health probes; serve SPA for browser visits
+        if (!accept.includes('text/html')) {
+          return sendBackendBanner(req, res);
+        }
+        next();
+      });
       app.use(express.static(distPath));
       app.get('*', (_req: Request, res: Response) => {
         res.sendFile(indexHtmlPath);
       });
     } else {
-      app.get('/', (_req: Request, res: Response) => {
-        res.json({
-          status: 'ok',
-          service: 'PlantMitra API & Gemini Live WebSocket Backend',
-          health: '/api/health',
-          liveWebSocket: '/api/live',
-          liveModel: LIVE_VOICE_MODEL,
-        });
-      });
+      app.get('/', sendBackendBanner);
     }
   }
 

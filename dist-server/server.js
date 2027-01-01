@@ -224,6 +224,14 @@ function verifyLiveSessionTicket(ticket) {
     return { valid: false, reason: "Corrupt session ticket payload" };
   }
 }
+app.get("/health", (req, res) => {
+  applyAllowlistedCors(req, res);
+  res.status(200).json({
+    status: "ok",
+    service: "plantmitra-backend",
+    websocket: "/api/live"
+  });
+});
 app.get("/api/health", (_req, res) => {
   res.json({
     status: "ok",
@@ -1031,23 +1039,31 @@ async function startServer() {
       }
     });
   } else {
-    const distPath = path.resolve(__dirname, "dist");
+    const candidateDistPaths = [
+      path.resolve(__dirname, "dist"),
+      path.resolve(__dirname, "..", "dist")
+    ];
+    const distPath = candidateDistPaths.find((p) => fs.existsSync(path.resolve(p, "index.html"))) || candidateDistPaths[0];
     const indexHtmlPath = path.resolve(distPath, "index.html");
-    if (fs.existsSync(indexHtmlPath)) {
+    const backendOnly = process.env.BACKEND_ONLY === "true";
+    const hasFrontendBuild = !backendOnly && fs.existsSync(indexHtmlPath);
+    const sendBackendBanner = (_req, res) => {
+      res.status(200).type("text/plain").send("PlantMitra Backend Running\nStatus: OK\nService: Gemini Live WebSocket Backend\n");
+    };
+    if (hasFrontendBuild) {
+      app.get("/", (req, res, next) => {
+        const accept = String(req.headers.accept || "");
+        if (!accept.includes("text/html")) {
+          return sendBackendBanner(req, res);
+        }
+        next();
+      });
       app.use(express.static(distPath));
       app.get("*", (_req, res) => {
         res.sendFile(indexHtmlPath);
       });
     } else {
-      app.get("/", (_req, res) => {
-        res.json({
-          status: "ok",
-          service: "PlantMitra API & Gemini Live WebSocket Backend",
-          health: "/api/health",
-          liveWebSocket: "/api/live",
-          liveModel: LIVE_VOICE_MODEL
-        });
-      });
+      app.get("/", sendBackendBanner);
     }
   }
   const server = app.listen(PORT, "0.0.0.0", () => {
