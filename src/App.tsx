@@ -65,6 +65,7 @@ export default function App() {
   // Navigation State
   const [currentView, setCurrentView] = useState<string>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
 
   // Global Filters & Context
   const [selectedProject, setSelectedProject] = useState<string>('ALL');
@@ -104,14 +105,15 @@ export default function App() {
           setIsSearchOpen(true);
         }
       }
-      if (e.key === 'Escape' && isSearchOpen) {
-        setIsSearchOpen(false);
+      if (e.key === 'Escape') {
+        if (isSearchOpen) setIsSearchOpen(false);
+        if (mobileMenuOpen) setMobileMenuOpen(false);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isSearchOpen]);
+  }, [isSearchOpen, mobileMenuOpen]);
 
   // Handlers
   const handleOpenDiagnosticWithQuery = (query: string, eqId?: string) => {
@@ -226,11 +228,12 @@ export default function App() {
     fuelEntries.filter((f) => f.alertType && f.alertType !== 'Normal').length;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100 antialiased">
-      {/* Sidebar */}
+    <div className="flex h-[100dvh] w-full overflow-hidden bg-slate-950 text-slate-100 antialiased">
+      {/* Sidebar (Slide-over drawer on mobile/tablet, docked rail on laptop/desktop) */}
       <Sidebar
         currentView={currentView}
         onNavigate={(v) => {
+          setMobileMenuOpen(false);
           if (v === 'ai-voice') {
             setIsVoiceAgentOpen(true);
           } else {
@@ -239,12 +242,14 @@ export default function App() {
         }}
         isCollapsed={sidebarCollapsed}
         setIsCollapsed={setSidebarCollapsed}
+        isMobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
         breakdownCount={breakdowns.filter((b) => b.finalStatus === 'Open').length}
         overduePmCount={pmRecords.filter((p) => p.status === 'Overdue').length}
       />
 
       {/* Main Column */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* TopBar */}
         <TopBar
           selectedProject={selectedProject}
@@ -266,12 +271,13 @@ export default function App() {
             setCurrentView('diagnostic');
           }}
           onOpenVoiceAgent={() => setIsVoiceAgentOpen(true)}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
           criticalAlertCount={criticalCount}
           onNavigate={(v) => setCurrentView(v)}
         />
 
         {/* Dynamic View Content Area */}
-        <main className="flex-1 overflow-y-auto px-4 md:px-8 py-6">
+        <main className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden px-3 sm:px-5 lg:px-7 py-4 sm:py-6 pb-[max(5.5rem,env(safe-area-inset-bottom))] sm:pb-24">
           {currentView === 'dashboard' && (
             <DashboardView
               equipment={equipment}
@@ -459,8 +465,10 @@ export default function App() {
         onNavigate={(v) => setCurrentView(v)}
       />
 
-      {/* Floating Persistent Voice Trigger */}
-      <FloatingVoiceTrigger onOpenVoiceAgent={() => setIsVoiceAgentOpen(true)} />
+      {/* Floating Persistent Voice Trigger (hidden while Voice Modal is open) */}
+      {!isVoiceAgentOpen && (
+        <FloatingVoiceTrigger onOpenVoiceAgent={() => setIsVoiceAgentOpen(true)} />
+      )}
     </div>
   );
 }

@@ -223,27 +223,29 @@ Please ensure equipment model, HMR, error codes, and field symptoms are noted be
   };
 
   return (
-    <div className="flex flex-col h-[calc(100vh-8rem)] space-y-4">
+    <div className="flex flex-col h-[calc(100dvh-7.5rem)] sm:h-[calc(100dvh-8.5rem)] min-h-[420px] space-y-3 sm:space-y-4">
       {/* Title & Mode Toggle Header */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between border-b border-slate-800 pb-3 gap-3 shrink-0">
-        <div className="flex items-center space-x-2.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/40">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between border-b border-slate-800 pb-3 gap-2.5 sm:gap-3 shrink-0">
+        <div className="flex items-center space-x-2.5 min-w-0">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/20 text-amber-400 border border-amber-500/40">
             <Bot className="h-5 w-5" />
           </div>
-          <div>
-            <div className="flex items-center space-x-2">
-              <h1 className="text-lg font-black text-white">PLANT AND MACHINERY – AI Technical Assistant</h1>
-              <span className="rounded bg-amber-500 text-slate-950 px-1.5 py-0.5 text-[9px] font-black uppercase">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              <h1 className="text-sm sm:text-lg font-black text-white leading-tight">
+                PLANT AND MACHINERY – AI Technical Assistant
+              </h1>
+              <span className="rounded bg-amber-500 text-slate-950 px-1.5 py-0.5 text-[9px] font-black uppercase shrink-0">
                 Voice + Text
               </span>
             </div>
-            <p className="text-[11px] text-slate-400">
+            <p className="text-[11px] text-slate-400 truncate sm:whitespace-normal">
               Grounded in OEM manuals, hydraulic schematics, and structured Indian infrastructure fleet data
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 self-end lg:self-center">
+        <div className="flex flex-wrap items-center gap-2 self-start lg:self-center">
           {/* Voice & Reply Language Switcher */}
           <div className="flex items-center rounded-xl bg-slate-950 p-0.5 border border-slate-800 text-[11px]">
             <Globe className="h-3 w-3 text-amber-400 mx-1.5 shrink-0" />

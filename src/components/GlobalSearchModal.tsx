@@ -87,8 +87,8 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/80 p-4 pt-16 backdrop-blur-md animate-in fade-in duration-150">
-      <div className="relative w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[80vh]">
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/80 p-3 sm:p-4 pt-6 sm:pt-16 backdrop-blur-md animate-in fade-in duration-150">
+      <div className="relative w-full max-w-2xl rounded-2xl border border-slate-700 bg-slate-900 shadow-2xl overflow-hidden flex flex-col max-h-[88dvh] sm:max-h-[80dvh]">
         {/* Search Bar Input */}
         <div className="flex items-center border-b border-slate-800 px-4 py-3.5 bg-slate-950">
           <Search className="h-5 w-5 text-amber-400 mr-3 shrink-0" />

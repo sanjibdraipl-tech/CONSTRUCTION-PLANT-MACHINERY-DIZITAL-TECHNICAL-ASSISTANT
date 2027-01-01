@@ -17,7 +17,7 @@ export const FloatingVoiceTrigger: React.FC<FloatingVoiceTriggerProps> = ({ onOp
   }, []);
 
   return (
-    <div className="fixed bottom-5 right-5 z-40 flex items-center space-x-2">
+    <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] right-[max(1rem,env(safe-area-inset-right))] z-40 flex items-center space-x-2">
       {/* Active Listening / Transcribing / Speech Bar */}
       {voiceState.isListening ? (
         <div className="hidden sm:flex items-center space-x-2.5 rounded-full border border-red-500/60 bg-slate-900/95 px-4 py-2 text-xs shadow-2xl backdrop-blur-md">

@@ -11,8 +11,8 @@ export const KpiFormulaModal: React.FC<KpiFormulaModalProps> = ({ kpi, onClose }
   if (!kpi) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm animate-in fade-in duration-200">
-      <div className="relative w-full max-w-xl rounded-2xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 sm:p-4 backdrop-blur-sm animate-in fade-in duration-200">
+      <div className="relative w-full max-w-xl max-h-[90dvh] overflow-y-auto rounded-2xl border border-slate-700 bg-slate-900 p-4 sm:p-6 shadow-2xl">
         {/* Header */}
         <div className="flex items-start justify-between border-b border-slate-800 pb-4">
           <div className="flex items-center space-x-3">
@@ -35,7 +35,7 @@ export const KpiFormulaModal: React.FC<KpiFormulaModalProps> = ({ kpi, onClose }
         </div>
 
         {/* Current Metric Value Card */}
-        <div className="my-5 flex items-center justify-between rounded-xl bg-slate-950 p-4 border border-slate-800">
+        <div className="my-4 sm:my-5 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-950 p-3.5 sm:p-4 border border-slate-800">
           <div>
             <span className="text-xs text-slate-400">Current Measured Value</span>
             <div className="flex items-baseline space-x-1.5 mt-0.5">
